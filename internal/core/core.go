@@ -35,11 +35,13 @@ type Identity struct {
 // RequestRecord is the vendor-neutral canonical form of one egress attempt.
 type RequestRecord struct {
 	Method       string            `json:"method"`
-	Host         string            `json:"host"`          // the forwarded SNI
-	OriginalHost string            `json:"original_host"` // Host header as sent
+	Host         string            `json:"host"`          // the forwarded SNI; the upstream destination
+	OriginalHost string            `json:"original_host"` // Host header as received (the forwardURL host at this seam)
 	Path         string            `json:"path"`
 	Query        string            `json:"query,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"` // config-listed subset only
+	Scheme       string            `json:"scheme"`            // upstream scheme, from the vendor's forwarded-scheme header
+	Port         string            `json:"port,omitempty"`    // upstream port, from the vendor's forwarded-port header ("" = scheme default)
+	Headers      map[string]string `json:"headers,omitempty"` // the client's request headers, vendor forwarding headers excluded
 	Body         []byte            `json:"-"`
 	BodySHA256   string            `json:"body_sha256"`
 	BodySize     int               `json:"body_size"`
@@ -71,16 +73,18 @@ const (
 // Code enumerates every reason a request can be refused. Codes are part of
 // the machine-readable contract the sandbox-side agent consumes.
 const (
-	CodeOK                   = "ok"
-	CodeUnauthorized         = "unauthorized"          // OIDC verification failed
-	CodeHostMismatch         = "host_mismatch"         // domain fronting: client Host != SNI (adapters that observe the client's inner Host, e.g. the inc-2 MITM adapter; the Vercel forwardURL seam never sees it)
-	CodeUnmapped             = "unmapped"              // no policy for host/path/method
-	CodeBodyTooLarge         = "body_too_large"        // over MaxBodyBytes
-	CodeMalformedBody        = "malformed_body"        // body is not valid JSON where required
-	CodeArgumentMissing      = "argument_missing"      // configured pointer resolved nothing
-	CodePolicyViolation      = "policy_violation"      // a rule denied the action
-	CodeEvaluatorUnavailable = "evaluator_unavailable" // hook timeout/error: fail-closed
-	CodeInternal             = "internal"              // unexpected; still fail-closed
+	CodeOK                    = "ok"
+	CodeUnauthorized          = "unauthorized"           // OIDC verification failed
+	CodeHostMismatch          = "host_mismatch"          // domain fronting: client Host != SNI (adapters that observe the client's inner Host, e.g. the inc-2 MITM adapter; the Vercel forwardURL seam never sees it)
+	CodeUnmapped              = "unmapped"               // no policy for host/path/method
+	CodeBodyTooLarge          = "body_too_large"         // over MaxBodyBytes
+	CodeMalformedBody         = "malformed_body"         // body is not valid JSON where required
+	CodeArgumentMissing       = "argument_missing"       // configured pointer resolved nothing
+	CodePolicyViolation       = "policy_violation"       // a rule denied the action
+	CodeEvaluatorUnavailable  = "evaluator_unavailable"  // hook timeout/error: fail-closed
+	CodeCredentialUnavailable = "credential_unavailable" // a credential placeholder could not be resolved after an allow: fail-closed
+	CodeUpstreamUnavailable   = "upstream_unavailable"   // allowed and injected, but the upstream could not be reached: 502, never an allow-shaped response
+	CodeInternal              = "internal"               // unexpected; still fail-closed
 )
 
 // Decision is the result of the pipeline for one request: the verdict, the
@@ -111,15 +115,45 @@ type MapResult struct {
 }
 
 // Mapping is one configured (host, path, method) route to a tool plus its
-// extraction pointers and built-in rules.
+// extraction pointers, built-in rules, and the upstream headers exgress
+// rewrites on an allowed request.
 type Mapping struct {
 	Host       string     `yaml:"host"        json:"host"`
 	PathPrefix string     `yaml:"path_prefix" json:"path_prefix"`
 	Method     string     `yaml:"method"      json:"method"`
 	Tool       string     `yaml:"tool"        json:"tool"`
 	Arguments  []Argument `yaml:"arguments"   json:"arguments"`
-	Rules      []Rule     `yaml:"rules"       json:"rules,omitempty"`
+	// InjectHeaders are upstream header values exgress sets on an allowed
+	// request, replacing whatever the sandbox sent for those header names.
+	// Values may embed one credential placeholder. The sandbox's value for a
+	// listed header is removed even when the configured value is static.
+	InjectHeaders map[string]string `yaml:"inject_headers" json:"inject_headers,omitempty"`
+	Rules         []Rule            `yaml:"rules"       json:"rules,omitempty"`
 }
+
+// Credentials configures how credential placeholders are resolved. The
+// prefix defaults to DefaultPlaceholderPrefix.
+type Credentials struct {
+	PlaceholderPrefix string `yaml:"placeholder_prefix"`
+	// Static maps a secret name to the environment variable holding it.
+	Static *StaticCredentials `yaml:"static"`
+	// AWSSecretsManager maps a secret name to a secret ARN or id.
+	AWSSecretsManager *AWSSecretsManagerCredentials `yaml:"aws_secrets_manager"`
+}
+
+type StaticCredentials struct {
+	Env map[string]string `yaml:"env"`
+}
+
+type AWSSecretsManagerCredentials struct {
+	Region          string            `yaml:"region"`
+	Secrets         map[string]string `yaml:"secrets"`
+	CacheTTLSeconds int               `yaml:"cache_ttl_seconds"`
+}
+
+// DefaultPlaceholderPrefix is the credential placeholder prefix unless the
+// configuration overrides it.
+const DefaultPlaceholderPrefix = "EXGRESS_VAULT_"
 
 // Argument is one extracted policy argument.
 type Argument struct {

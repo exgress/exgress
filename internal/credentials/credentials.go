@@ -1,0 +1,139 @@
+// Package credentials resolves credential placeholders in configured
+// upstream header values. Resolution happens only after an allow verdict;
+// the package never decides anything, it only answers "what is the secret
+// named X".
+//
+// Secrets are held in memory only and are never logged, receipted, or sent
+// to an evaluator. A Secret zeroes its bytes when the caller releases it.
+package credentials
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/exgress/exgress/internal/core"
+)
+
+// Provider answers lookups for secret names. Implementations must be safe
+// for concurrent use. An unknown name returns an error wrapping ErrNotFound
+// so the resolver can tell "not configured" apart from a backend outage —
+// both deny, but the receipt says which.
+type Provider interface {
+	Get(secretName string) ([]byte, error)
+}
+
+// ErrNotFound marks a secret name no provider knows.
+var ErrNotFound = errors.New("secret not found in any configured provider")
+
+// Secret holds resolved secret bytes in memory. Release zeroes them. A
+// Secret must not be copied after it is created.
+type Secret struct {
+	b []byte
+}
+
+// NewSecret takes ownership of b.
+func NewSecret(b []byte) Secret { return Secret{b: b} }
+
+// Bytes returns the secret. The slice is only valid until Release.
+func (s Secret) Bytes() []byte { return s.b }
+
+// Release zeroes the secret's memory.
+func (s Secret) Release() {
+	for i := range s.b {
+		s.b[i] = 0
+	}
+}
+
+// Resolver turns configured header values into concrete upstream values.
+type Resolver struct {
+	prefix    string
+	providers []Provider
+}
+
+// NewResolver builds a resolver over the configured providers. The prefix
+// must be non-empty; core validation guarantees it.
+func NewResolver(prefix string, providers ...Provider) *Resolver {
+	return &Resolver{prefix: prefix, providers: providers}
+}
+
+// Resolution is the outcome of resolving one configured header value.
+// Exactly one of Value and Deny is set.
+type Resolution struct {
+	// Value is the concrete upstream header value. The caller owns it and
+	// must call Release when the request is done.
+	Value Secret
+	// Deny is the fail-closed decision when the value could not be resolved.
+	Deny core.Decision
+}
+
+// Resolve produces the upstream value for one configured header value. The
+// value may be a bare placeholder (the whole value is the secret), embed
+// exactly one placeholder (e.g. "Bearer EXGRESS_VAULT_STRIPE_KEY"), or
+// contain none (a static upstream value).
+func (r *Resolver) Resolve(configured string) Resolution {
+	name, start, end, ok := core.Placeholder(configured, r.prefix)
+	if !ok {
+		// Static value: nothing to resolve. Returned as a Secret anyway so
+		// callers handle one type.
+		return Resolution{Value: NewSecret([]byte(configured))}
+	}
+
+	secret, err := r.lookup(name)
+	if err != nil {
+		d := core.NewDeny(core.CodeCredentialUnavailable,
+			fmt.Sprintf("credential %q could not be resolved; failing closed: %v", name, truncate(err.Error(), 200)))
+		// A rule the operator can find in the receipts, naming the secret
+		// (never its value).
+		d.Rule = "credential." + name
+		return Resolution{Deny: d}
+	}
+	defer secret.Release()
+
+	// start..end spans the whole placeholder (prefix + name); splice the
+	// secret in its place.
+	out := make([]byte, 0, start+len(secret.b)+(len(configured)-end))
+	out = append(out, configured[:start]...)
+	out = append(out, secret.b...)
+	out = append(out, configured[end:]...)
+	return Resolution{Value: NewSecret(out)}
+}
+
+// lookup asks each provider in order. A backend error is returned at once
+// so the deny names an outage rather than a missing configuration; only
+// when every provider reports "unknown name" is the name not found.
+func (r *Resolver) lookup(name string) (Secret, error) {
+	missing := false
+	for _, p := range r.providers {
+		b, err := p.Get(name)
+		switch {
+		case err == nil && len(b) > 0:
+			return NewSecret(b), nil
+		case err == nil:
+			// A provider that returns nothing for a known name is broken;
+			// an empty credential must never be injected.
+			zero(b)
+			return Secret{}, fmt.Errorf("a credential provider returned an empty secret for %q", name)
+		case errors.Is(err, ErrNotFound):
+			missing = true
+		default:
+			return Secret{}, err
+		}
+	}
+	if missing {
+		return Secret{}, fmt.Errorf("secret %q: %w", name, ErrNotFound)
+	}
+	return Secret{}, ErrNotFound
+}
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
