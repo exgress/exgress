@@ -14,7 +14,7 @@ Status: M1 and M2 complete (2026-11-30) — the decision path and the action pat
 
 These are architectural commitments, not preferences. A change that violates any of them is wrong even if every test passes.
 
-- **Fail-closed.** Every failure path — unmapped request, oversized body, failed OIDC verification, evaluator timeout, unresolvable credential placeholder, upstream outage — denies (or, for an upstream outage, answers `502`) with a receipt that explains why. There is no code path that passes traffic without a verdict. The only fail-open behavior is the explicit per-environment toggle, and its use is receipt-recorded.
+- **Fail-closed.** Every failure path — unmapped request, oversized body, failed OIDC verification, evaluator timeout, unresolvable credential placeholder, upstream outage — denies (or, for an upstream outage, answers `502`) with a receipt that explains why. There is no code path that passes traffic without a verdict, and no fail-open mode. Shadow mode is the only way traffic passes a would-have denial, and every such decision is receipt-recorded.
 - **No semantic logic.** No ontology, no baselines, no NLI, no policy semantics in this repository beyond the deliberately basic built-in rules. Verdicts come from the built-in static rules or the policy hook (`docs/hook-spec.md`). This is a deliberate scope boundary, not an accident.
 - **The hook is the only contract.** Nothing in this repository imports from, links to, or references any vendor's packages. The evaluator is a URL.
 - **Secrets hygiene.** Resolved secrets exist in memory only; they are never written to disk, logs, receipts, or hook requests, and are zeroed after each request. A credential is injected only after an allow verdict.

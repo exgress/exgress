@@ -110,9 +110,9 @@ what happened — never as allows, and never silently:
   surfaced to the agent).
 - Unparseable body or unknown `verdict`: `evaluator_unavailable`.
 
-Evaluators that are down therefore deny traffic rather than open it. Deployments
-that cannot tolerate this use the documented per-environment fail-open toggle,
-and the receipts produced while it is active record that they did.
+Evaluators that are down therefore deny traffic rather than open it. There is no
+fail-open mode; deployments that cannot tolerate this run in shadow mode, which
+forwards everything and receipts the would-have verdict.
 
 ## Contract tests
 

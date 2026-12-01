@@ -17,8 +17,8 @@ exgress is a standalone, open-source egress gateway for AI agent sandboxes. It a
 Three core design ideas:
 
 - **The data plane, not the decision.** exgress receives traffic, verifies vendor identity, maps requests to policy arguments, injects credentials, forwards upstream, and records receipts. The verdict itself comes from a policy evaluator over an open, versioned hook ([docs/hook-spec.md](hook-spec.md)): either exgress's built-in static rules, or an external evaluator — an [OPA](https://www.openpolicyagent.org/) server running your Rego ([template](templates/opa/)), or any service that implements the hook — selected by one configuration URL. No policy semantics beyond the deliberately basic built-in rules live in this repository.
-- **Fail-closed everywhere.** An unmapped host/path/method, an oversized body, an unverifiable OIDC token, an evaluator timeout, an unresolvable credential placeholder — each denies the request with a receipt explaining why, never silently passes traffic. The only fail-open behavior is an explicit per-environment toggle, and its use is recorded in the receipts it produces.
-- **Every decision leaves a receipt.** The receipt is the unit of evidence: request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, chain and attempt, latency. Receipts are append-only JSONL; M3 adds record-to-record hash chaining, Ed25519 batch signatures, and offline verification by the same binary that writes them.
+- **Fail-closed everywhere.** An unmapped host/path/method, an oversized body, an unverifiable OIDC token, an evaluator timeout, an unresolvable credential placeholder — each denies the request with a receipt explaining why, never silently passes traffic. There is no fail-open mode in this repository; a deployment that cannot tolerate fail-closed uses shadow mode, which is receipt-recorded.
+- **Every decision leaves a receipt.** The receipt is the unit of evidence: request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, latency. Receipts are append-only JSONL; M3 adds record-to-record hash chaining, Ed25519 batch signatures, and offline verification by the same binary that writes them.
 
 Vendor extensibility is architectural, not incidental: the vercel adapter is the first implementation of a boundary (identity verification + request normalization) that later adapters — E2B (SOCKS5), Daytona (`outboundProxyUrl`), Docker/K8s (generic MITM) — implement without touching the core pipeline. Increment-2 adapters are new packages under `internal/adapter/`, not changes to the core.
 
@@ -120,7 +120,7 @@ flowchart TB
 [](#policy)
 
 - **Hook client:** when `evaluator_url` is set, verdicts come from the external evaluator over hook spec v0.1 (HTTPS POST, bearer token `evaluator_token`, 250ms hard timeout, config-tunable). Timeout or transport error denies fail-closed; the receipt records that an evaluator outage, not a policy rule, produced the deny.
-- **Built-in rules:** standalone mode (no `evaluator_url`) evaluates static rules defined in the same mapping config: host/method/path matchers, header presence, per-call numeric caps on extracted arguments. Deterministic, unit-tested, and deliberately basic — the standalone wedge, not the moat.
+- **Built-in rules:** standalone mode (no `evaluator_url`) evaluates static rules defined in the same mapping config: per-call numeric caps (`numeric_max`, `numeric_min`) and required arguments (`required`) over extracted values. Deterministic, unit-tested, and deliberately basic. Anything richer — header matchers, cross-request state, semantics — belongs in an external evaluator over the hook.
 - **Verdict handling:** an allow carries `rule`, `policy_version`, and `snapshot_id` from the evaluator and passes them to the receipt; a deny additionally carries `reason` and `corrective_action`, which the server renders as the structured 403 body. Response schema is identical in both modes, so the sandbox-side agent experience does not depend on which evaluator is configured.
 
 ### Credentials — internal/credentials
@@ -143,7 +143,7 @@ flowchart TB
 
 [](#receipts)
 
-- **Schema:** request digest (SHA-256 over method/path/query/body), extracted arguments, verdict, fired rule, `policy_version` + `snapshot_id`, identity (vendor, team, project, sandbox), chain id and attempt, decision latency, receipt id, and — for forwarded requests — the upstream status code. No raw bodies, no secrets — by construction, not by redaction.
+- **Schema:** request digest (SHA-256 over method/host/path/query/body), extracted arguments, verdict, fired rule, `policy_version` + `snapshot_id`, identity (vendor, team, project, sandbox), shadow flag, decision latency, receipt id, and — for forwarded requests — the upstream status code. No raw bodies, no secrets — by construction, not by redaction. Chain ids and attempt counters arrive with M3, alongside the hash chain.
 - **Chain:** append-only JSONL; M3 adds a per-record SHA-256 of the previous record's canonical bytes, Ed25519 batch signatures every N records and at shutdown, and the `exgress verify` command.
 
 ### Templates — templates/vercel
