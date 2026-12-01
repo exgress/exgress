@@ -175,55 +175,69 @@ func (s *Server) renderDeny(w http.ResponseWriter, d core.Decision, id string) {
 // would-have denial.
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, start time.Time, ident core.Identity, rec *core.RequestRecord, mapping core.Mapping, d core.Decision, args map[string]any, shadow bool) {
 	// 6. Credentials: resolved only now, after the verdict. Values stay
-	// byte slices end to end — a Go string's backing memory cannot be
-	// zeroed — and the forwarder zeroes them once the request is written.
+	// byte slices end to end and are zeroed on every exit from this
+	// function, panics included. The forwarder zeroes them itself once the
+	// request is written; zeroing an already-zeroed slice is harmless, so
+	// the deferred pass is a backstop for paths that never reach it.
 	injected := make(map[string][]byte, len(mapping.InjectHeaders))
+	defer releaseAll(injected)
 	for name, tmpl := range mapping.InjectHeaders {
-		res := s.resolver.Resolve(tmpl)
-		if res.Deny.Code != "" {
-			releaseAll(injected)
-			s.deny(w, start, ident, rec, mapping, res.Deny, args)
+		value, deny, denied := s.resolver.Resolve(tmpl)
+		if denied {
+			value.Release()
+			s.deny(w, start, ident, rec, mapping, deny, args)
 			return
 		}
-		// res.Value's buffer becomes the injected value; the forwarder
-		// takes ownership of zeroing it.
-		injected[http.CanonicalHeaderKey(name)] = res.Value.Bytes()
+		injected[http.CanonicalHeaderKey(name)] = value.Bytes()
 	}
 
 	// 7. Upstream.
 	decisionLatency := time.Since(start)
 	res, err := s.fwd.Forward(r.Context(), w, rec, rec.Body, injected)
 	id := receipts.NewID()
-	if err != nil {
-		if !errors.Is(err, forwarder.ErrUnavailable) {
-			// Defensive: the forwarder classifies every failure as
-			// ErrUnavailable; anything else is a bug, and still fails closed.
-			err = forwarder.ErrUnavailable
-		}
-		if res.StatusCode == 0 {
-			// No upstream response reached us, so nothing has been written:
-			// render the 502 ourselves.
-			up := core.NewDeny(core.CodeUpstreamUnavailable, "the upstream could not be reached; the request was not completed")
-			s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, up, shadow, args, 0)
-			s.writeJSON(w, http.StatusBadGateway, denyBody{
-				Code:    up.Code,
-				Reason:  up.Reason,
-				Receipt: id,
-			})
+	if err == nil {
+		// 8. Success: the upstream's answer is on its way to the sandbox.
+		// The receipt records the policy verdict and the upstream status
+		// together.
+		s.writeReceipt(id, start, decisionLatency, ident, rec, mapping.Tool, d, shadow, args, res.StatusCode)
+		return
+	}
+
+	if !errors.Is(err, forwarder.ErrUnavailable) {
+		// Defensive: the forwarder classifies every failure as
+		// ErrUnavailable; anything else is a bug, and still fails closed.
+		err = forwarder.ErrUnavailable
+	}
+
+	if res.StatusCode != 0 {
+		// An upstream response arrived and the relay broke while streaming
+		// it. Distinguish who went away: the sandbox hanging up is not an
+		// upstream failure, and recording one for a call that the upstream
+		// completed (possibly a non-idempotent one) would be false evidence.
+		if r.Context().Err() != nil {
+			s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, d, shadow, args, res.StatusCode)
+			log.Printf("sandbox disconnected mid-response (receipt %s, upstream status %d)", id, res.StatusCode)
 			return
 		}
-		// An upstream response arrived but the relay broke mid-stream: the
-		// status line and part of the body are already on the wire. Record
-		// what happened; there is nothing safe left to write.
-		log.Printf("upstream relay interrupted (receipt %s): %v", id, err)
+		log.Printf("upstream relay interrupted (receipt %s, upstream status %d): %v", id, res.StatusCode, err)
 		up := core.NewDeny(core.CodeUpstreamUnavailable, "the upstream response was interrupted before it completed")
 		s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, up, shadow, args, res.StatusCode)
 		return
 	}
 
-	// 8. Success: the upstream's answer is on its way to the sandbox. The
-	// receipt records the policy verdict and the upstream status together.
-	s.writeReceipt(id, start, decisionLatency, ident, rec, mapping.Tool, d, shadow, args, res.StatusCode)
+	// No upstream response reached us, so nothing has been written: render
+	// the 502 ourselves. The cause goes to the operator's log — the
+	// forwarder's description carries the upstream host and error class but
+	// never a URL, a query, or a header value — and the receipt id ties the
+	// log line to the decision.
+	log.Printf("upstream unavailable (receipt %s): %v", id, err)
+	up := core.NewDeny(core.CodeUpstreamUnavailable, "the upstream could not be reached; the request was not completed")
+	s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, up, shadow, args, 0)
+	s.writeJSON(w, http.StatusBadGateway, denyBody{
+		Code:    up.Code,
+		Reason:  up.Reason,
+		Receipt: id,
+	})
 }
 
 // pinUpstream rewrites the record's scheme and port to the mapping's

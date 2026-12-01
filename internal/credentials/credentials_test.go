@@ -46,16 +46,15 @@ func newResolver(providers ...Provider) *Resolver {
 	return NewResolver(core.DefaultPlaceholderPrefix, providers...)
 }
 
-// mustResolve asserts that a configured value resolves to want and returns
-// nothing on success.
+// mustResolve asserts that a configured value resolves to want.
 func mustResolve(t *testing.T, r *Resolver, configured, want string) {
 	t.Helper()
-	res := r.Resolve(configured)
-	if res.Deny.Code != "" {
-		t.Fatalf("Resolve(%q): unexpected deny %+v", configured, res.Deny)
+	value, deny, denied := r.Resolve(configured)
+	if denied {
+		t.Fatalf("Resolve(%q): unexpected deny %+v", configured, deny)
 	}
-	defer res.Value.Release()
-	if got := string(res.Value.Bytes()); got != want {
+	defer value.Release()
+	if got := string(value.Bytes()); got != want {
 		t.Fatalf("Resolve(%q) = %q, want %q", configured, got, want)
 	}
 }
@@ -96,19 +95,19 @@ func TestResolveBarePrefixIsNotAPlaceholder(t *testing.T) {
 
 func TestResolveUnknownSecretDeniesFailClosed(t *testing.T) {
 	r := newResolver(&fakeProvider{})
-	res := r.Resolve("Bearer EXGRESS_VAULT_NOPE")
-	if res.Deny.Allowed() {
+	value, deny, denied := r.Resolve("Bearer EXGRESS_VAULT_NOPE")
+	if !denied {
 		t.Fatal("an unknown secret must deny")
 	}
-	if res.Deny.Code != core.CodeCredentialUnavailable {
-		t.Fatalf("code = %q, want %q", res.Deny.Code, core.CodeCredentialUnavailable)
+	if deny.Code != core.CodeCredentialUnavailable {
+		t.Fatalf("code = %q, want %q", deny.Code, core.CodeCredentialUnavailable)
 	}
 	// The rule names the secret, never its value, so an operator can find
 	// it in the receipts.
-	if res.Deny.Rule != "credential.NOPE" {
-		t.Fatalf("rule = %q, want credential.NOPE", res.Deny.Rule)
+	if deny.Rule != "credential.NOPE" {
+		t.Fatalf("rule = %q, want credential.NOPE", deny.Rule)
 	}
-	if res.Value.Bytes() != nil {
+	if value.Bytes() != nil {
 		t.Fatal("a deny must not carry a value")
 	}
 }
@@ -129,12 +128,12 @@ func TestResolveProviderOutageDeniesAndDoesNotFallThrough(t *testing.T) {
 	second := &fakeProvider{values: map[string][]byte{"K": []byte("fallback")}}
 	r := newResolver(first, second)
 
-	res := r.Resolve("EXGRESS_VAULT_K")
-	if res.Deny.Allowed() || res.Deny.Code != core.CodeCredentialUnavailable {
-		t.Fatalf("an outage must deny: %+v", res.Deny)
+	_, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	if !denied || deny.Code != core.CodeCredentialUnavailable {
+		t.Fatalf("an outage must deny: denied=%v %+v", denied, deny)
 	}
-	if !strings.Contains(res.Deny.Reason, "vault sealed") {
-		t.Fatalf("the reason must carry the backend error so it reads as an outage, not a missing config: %q", res.Deny.Reason)
+	if !strings.Contains(deny.Reason, "vault sealed") {
+		t.Fatalf("the reason must carry the backend error so it reads as an outage, not a missing config: %q", deny.Reason)
 	}
 	if second.callCount() != 0 {
 		t.Fatal("the walk must stop at the first provider that errors")
@@ -143,21 +142,24 @@ func TestResolveProviderOutageDeniesAndDoesNotFallThrough(t *testing.T) {
 
 func TestResolveRefusesEmptySecret(t *testing.T) {
 	r := newResolver(&fakeProvider{values: map[string][]byte{"K": nil}})
-	res := r.Resolve("EXGRESS_VAULT_K")
-	if res.Deny.Allowed() || res.Deny.Code != core.CodeCredentialUnavailable {
-		t.Fatalf("an empty secret must never be injected: %+v", res.Deny)
+	value, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	if !denied || deny.Code != core.CodeCredentialUnavailable || value.Bytes() != nil {
+		t.Fatalf("an empty secret must never be injected: denied=%v %+v", denied, deny)
 	}
 }
 
 func TestReleaseZeroesMemory(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"K": []byte("supersecret")}}
 	r := newResolver(p)
-	res := r.Resolve("Bearer EXGRESS_VAULT_K")
-	buf := res.Value.Bytes()
+	value, _, denied := r.Resolve("Bearer EXGRESS_VAULT_K")
+	if denied {
+		t.Fatal("unexpected deny")
+	}
+	buf := value.Bytes()
 	if !bytes.Contains(buf, []byte("supersecret")) {
 		t.Fatal("expected the secret in the resolved value")
 	}
-	res.Value.Release()
+	value.Release()
 	if !bytes.Equal(buf, make([]byte, len(buf))) {
 		t.Fatalf("Release must zero the resolved bytes, got %q", buf)
 	}
@@ -166,13 +168,16 @@ func TestReleaseZeroesMemory(t *testing.T) {
 func TestResolveDoesNotMutateTheProvidersCopy(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"K": []byte("supersecret")}}
 	r := newResolver(p)
-	res := r.Resolve("EXGRESS_VAULT_K")
-	res.Value.Release()
+	value, _, _ := r.Resolve("EXGRESS_VAULT_K")
+	value.Release()
 	// The provider's stored value is untouched: a second resolve still works.
-	res2 := r.Resolve("EXGRESS_VAULT_K")
-	defer res2.Value.Release()
-	if string(res2.Value.Bytes()) != "supersecret" {
-		t.Fatalf("releasing one resolution must not zero the provider's copy, got %q", res2.Value.Bytes())
+	value2, _, denied := r.Resolve("EXGRESS_VAULT_K")
+	if denied {
+		t.Fatal("unexpected deny")
+	}
+	defer value2.Release()
+	if string(value2.Bytes()) != "supersecret" {
+		t.Fatalf("releasing one resolution must not zero the provider's copy, got %q", value2.Bytes())
 	}
 }
 
@@ -390,5 +395,26 @@ func TestAWSValidatesConfiguration(t *testing.T) {
 	// is loaded, so this test makes no network call.
 	if _, err := NewAWSSecretsManager(context.Background(), "us-east-1", nil, 0); err == nil {
 		t.Fatal("an empty secret map must be rejected")
+	}
+}
+
+// TestResolveOutcomesAreUnambiguous pins the API shape: a caller must be able
+// to tell "resolved" from "denied" from the returned flag alone, without
+// inspecting a Decision's fields. An earlier signature returned a struct
+// whose zero-value Decision read as "not allowed" under Decision.Allowed(),
+// so a successful resolution was mistaken for a denial and every allow was
+// answered with an empty 403.
+func TestResolveOutcomesAreUnambiguous(t *testing.T) {
+	r := newResolver(&fakeProvider{values: map[string][]byte{"K": []byte("v")}})
+
+	value, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	if denied || deny.Code != "" || len(value.Bytes()) == 0 {
+		t.Fatalf("a successful resolution must return denied=false, an empty deny, and a value: denied=%v deny=%+v", denied, deny)
+	}
+	value.Release()
+
+	_, deny, denied = r.Resolve("EXGRESS_VAULT_MISSING")
+	if !denied || deny.Code == "" {
+		t.Fatalf("a failed resolution must return denied=true with a populated deny: denied=%v deny=%+v", denied, deny)
 	}
 }

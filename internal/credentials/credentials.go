@@ -56,26 +56,24 @@ func NewResolver(prefix string, providers ...Provider) *Resolver {
 	return &Resolver{prefix: prefix, providers: providers}
 }
 
-// Resolution is the outcome of resolving one configured header value.
-// Exactly one of Value and Deny is set.
-type Resolution struct {
-	// Value is the concrete upstream header value. The caller owns it and
-	// must call Release when the request is done.
-	Value Secret
-	// Deny is the fail-closed decision when the value could not be resolved.
-	Deny core.Decision
-}
-
 // Resolve produces the upstream value for one configured header value. The
 // value may be a bare placeholder (the whole value is the secret), embed
 // exactly one placeholder (e.g. "Bearer EXGRESS_VAULT_STRIPE_KEY"), or
 // contain none (a static upstream value).
-func (r *Resolver) Resolve(configured string) Resolution {
+//
+// It returns the value, a deny decision, and denied. Exactly one outcome
+// holds: denied is false and value is set, or denied is true and deny
+// carries the fail-closed decision. The flag exists so a caller cannot
+// mistake an absent denial for a present one — a zero-value Decision is not
+// "allow" under Decision.Allowed(), and reading it that way denies
+// everything, while reading a real denial's fields as empty lets everything
+// through. Test the flag.
+func (r *Resolver) Resolve(configured string) (value Secret, deny core.Decision, denied bool) {
 	name, start, end, ok := core.Placeholder(configured, r.prefix)
 	if !ok {
 		// Static value: nothing to resolve. Returned as a Secret anyway so
 		// callers handle one type.
-		return Resolution{Value: NewSecret([]byte(configured))}
+		return NewSecret([]byte(configured)), core.Decision{}, false
 	}
 
 	secret, err := r.lookup(name)
@@ -85,7 +83,7 @@ func (r *Resolver) Resolve(configured string) Resolution {
 		// A rule the operator can find in the receipts, naming the secret
 		// (never its value).
 		d.Rule = "credential." + name
-		return Resolution{Deny: d}
+		return Secret{}, d, true
 	}
 	defer secret.Release()
 
@@ -95,7 +93,7 @@ func (r *Resolver) Resolve(configured string) Resolution {
 	out = append(out, configured[:start]...)
 	out = append(out, secret.b...)
 	out = append(out, configured[end:]...)
-	return Resolution{Value: NewSecret(out)}
+	return NewSecret(out), core.Decision{}, false
 }
 
 // lookup asks each provider in order. A backend error is returned at once

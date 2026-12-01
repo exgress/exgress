@@ -120,6 +120,24 @@ type harness struct {
 	f           *testutil.OIDCFixture
 	receiptsDir string
 	up          *upstream
+	// dialTarget is the host:port every upstream connection is dialed at.
+	// A test may repoint it (for example at a closed port) so a case never
+	// depends on a real upstream being reachable.
+	dialTarget *func() string
+}
+
+// pointDialAtClosedPort makes every upstream dial fail immediately, with no
+// network dependency, so a test can observe the "upstream unavailable" path
+// deterministically.
+func (h *harness) pointDialAtClosedPort(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	*h.dialTarget = func() string { return addr }
 }
 
 // newHarness wires a gateway whose mapping forwards to a local upstream.
@@ -162,16 +180,18 @@ func newHarness(t *testing.T, mutate func(*core.Config), secretValue string) *ha
 	srv := New(cfg, evaluator, rec, resolver)
 	// Every upstream connection is dialed at the local recorder; the request
 	// itself still carries the real SNI as its Host.
+	dialTarget := func() string { return up.addr() }
+	h := &harness{f: f, receiptsDir: dir, up: up, dialTarget: &dialTarget}
 	srv.SetForwarder(forwarder.New(forwarder.Options{
 		UpstreamTimeout: 5 * time.Second,
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, up.addr())
+			return (&net.Dialer{}).DialContext(ctx, network, (*h.dialTarget)())
 		},
 	}))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-
-	return &harness{ts: ts, f: f, receiptsDir: dir, up: up}
+	h.ts = ts
+	return h
 }
 
 func (h *harness) token(team string) string {
@@ -595,12 +615,26 @@ func TestUpstreamSchemeAndPortArePinnedToTheMapping(t *testing.T) {
 		t.Fatal("a mismatched scheme/port request must never reach any upstream")
 	}
 
-	// The pinned values pass the check. (The forward then dials
-	// api.stripe.com:443 over TLS, which in a test environment is an
-	// unreachable upstream — a 502, not a 403: the pin check passed and the
-	// request was allowed through to the forwarder.)
+	// The pinned values pass the pin check. What happens next is the
+	// forwarder's business: with the dial pointed at a closed port the
+	// result is a deterministic 502 — offline, no real upstream involved.
+	// The proof that the pin check passed is the receipt: the decision is
+	// upstream_unavailable (it reached the forwarder), not upstream_mismatch.
+	h.pointDialAtClosedPort(t)
 	resp, body = send("https", "443")
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatalf("the pinned scheme/port must pass the pin check, got %+v", body)
+	if resp.StatusCode != http.StatusBadGateway || body["code"] != "upstream_unavailable" {
+		for _, r := range h.receipts(t) {
+			t.Logf("receipt: code=%q reason=%q verdict=%s shadow=%v", r.Code, r.Reason, r.Verdict, r.Shadow)
+		}
+		t.Fatalf("the pinned scheme/port must pass the pin check and reach the forwarder (502 upstream_unavailable), got %d %+v", resp.StatusCode, body)
+	}
+	mismatches := 0
+	for _, r := range h.receipts(t) {
+		if r.Code == "upstream_mismatch" {
+			mismatches++
+		}
+	}
+	if mismatches != 2 {
+		t.Fatalf("expected exactly the two mismatch denials to be receipted, got %d", mismatches)
 	}
 }
