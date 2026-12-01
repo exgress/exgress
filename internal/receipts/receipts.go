@@ -39,6 +39,10 @@ type Record struct {
 	SnapshotID       string         `json:"snapshot_id,omitempty"`
 	Shadow           bool           `json:"shadow"`
 	LatencyMS        float64        `json:"latency_ms"`
+	// UpstreamStatus is the upstream API's HTTP status when the request was
+	// forwarded, zero otherwise. Alongside Verdict it distinguishes "allowed
+	// and the API answered 402" from "denied by policy".
+	UpstreamStatus int `json:"upstream_status,omitempty"`
 }
 
 // Writer appends receipts. Safe for concurrent use.

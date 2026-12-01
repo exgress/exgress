@@ -2,16 +2,23 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/exgress/exgress/internal/adapter/vercel"
 	"github.com/exgress/exgress/internal/core"
+	"github.com/exgress/exgress/internal/credentials"
+	"github.com/exgress/exgress/internal/forwarder"
 	"github.com/exgress/exgress/internal/policy"
 	"github.com/exgress/exgress/internal/receipts"
 	"github.com/exgress/exgress/internal/testutil"
@@ -23,6 +30,10 @@ const testConfigYAML = `
 forward_url: https://gw.example.com/v1/vendors/vercel/forward
 allowed_teams: [team_allowed]
 policy_version: builtin-test
+credentials:
+  static:
+    env:
+      STRIPE_KEY: EXG_TEST_STRIPE_KEY
 mappings:
   - host: api.stripe.com
     path_prefix: /v1/refunds
@@ -31,6 +42,8 @@ mappings:
     arguments:
       - name: amount
         from_body: amount
+    inject_headers:
+      Authorization: Bearer EXGRESS_VAULT_STRIPE_KEY
     rules:
       - name: refund.per_call_limit.tier2
         type: numeric_max
@@ -40,7 +53,76 @@ mappings:
         corrective_action: "Retry with amount <= 5000.00, or route to tier-1 approval."
 `
 
-func newTestServer(t *testing.T, mutate func(*core.Config)) (*httptest.Server, *testutil.OIDCFixture, string) {
+// mapProvider is a deterministic in-memory credential provider.
+type mapProvider struct{ values map[string]string }
+
+func (m mapProvider) Get(name string) ([]byte, error) {
+	v, ok := m.values[name]
+	if !ok {
+		return nil, credentials.ErrNotFound
+	}
+	return []byte(v), nil
+}
+
+// upstream is a recording upstream standing in for the real API. The
+// gateway dials it for every request while still sending Host: api.stripe.com.
+type upstream struct {
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	hits     int
+	lastReq  *http.Request
+	lastBody string
+
+	status int
+	body   string
+}
+
+func newUpstream(t *testing.T) *upstream {
+	t.Helper()
+	u := &upstream{status: http.StatusOK, body: `{"id":"re_123","object":"refund","status":"succeeded"}`}
+	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.hits++
+		u.lastReq = r.Clone(r.Context())
+		u.lastBody = string(b)
+		status, body := u.status, u.body
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Request-Id", "req_upstream_1")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+func (u *upstream) addr() string {
+	return strings.TrimPrefix(u.srv.URL, "http://")
+}
+
+func (u *upstream) snapshot() (hits int, req *http.Request, body string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.hits, u.lastReq, u.lastBody
+}
+
+func (u *upstream) setStatus(status int, body string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.status, u.body = status, body
+}
+
+type harness struct {
+	ts          *httptest.Server
+	f           *testutil.OIDCFixture
+	receiptsDir string
+	up          *upstream
+}
+
+// newHarness wires a gateway whose mapping forwards to a local upstream.
+func newHarness(t *testing.T, mutate func(*core.Config), secretValue string) *harness {
 	t.Helper()
 	f := testutil.NewOIDC(testAud)
 	t.Cleanup(f.JWKSSrv.Close)
@@ -57,14 +139,14 @@ func newTestServer(t *testing.T, mutate func(*core.Config)) (*httptest.Server, *
 		t.Fatalf("validate test config: %v", err)
 	}
 
-	rec, err := receipts.Open(filepath.Join(t.TempDir(), "receipts.jsonl"))
+	up := newUpstream(t)
+	dir := t.TempDir()
+	rec, err := receipts.Open(filepath.Join(dir, "receipts.jsonl"))
 	if err != nil {
 		t.Fatalf("open receipts: %v", err)
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 
-	// Evaluator selection mirrors cmd/exgress: unset URL = built-in rules;
-	// set URL = the hook client in the configured dialect (native | opa).
 	var evaluator policy.Evaluator
 	switch {
 	case cfg.EvaluatorURL == "":
@@ -75,33 +157,48 @@ func newTestServer(t *testing.T, mutate func(*core.Config)) (*httptest.Server, *
 		evaluator = policy.NewHook(cfg.EvaluatorURL, cfg.EvaluatorToken, cfg.EvaluatorTimeoutMS)
 	}
 
-	srv := New(cfg, evaluator, rec)
+	resolver := credentials.NewResolver(cfg.PlaceholderPrefix(), mapProvider{values: map[string]string{"STRIPE_KEY": secretValue}})
+	srv := New(cfg, evaluator, rec, resolver)
+	// Every upstream connection is dialed at the local recorder; the request
+	// itself still carries the real SNI as its Host.
+	srv.SetForwarder(forwarder.New(forwarder.Options{
+		UpstreamTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, up.addr())
+		},
+	}))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, f, recPath(t, rec)
+
+	return &harness{ts: ts, f: f, receiptsDir: dir, up: up}
 }
 
-// recPath reaches into the writer for its file path in a type-safe way.
-func recPath(t *testing.T, w *receipts.Writer) string {
-	t.Helper()
-	return w.Path()
+func (h *harness) token(team string) string {
+	return h.f.Mint(team, "proj_1", "sbx_1", "payments-agent", time.Now().Add(5*time.Minute))
 }
 
-// forwardPost simulates the live Vercel firewall's forwarded request, as
-// verified against the real firewall (2026-11-29): the original request
-// arrives as-is — original method, original path, original Host — plus the
-// vercel-forwarded-* headers and the OIDC token. It does NOT arrive at the
-// forwardURL's path; that path pins only the OIDC audience.
-func forwardPost(t *testing.T, ts *httptest.Server, token string, body []byte) *http.Response {
+// post simulates the live Vercel firewall's forwarded request, as verified
+// against the real firewall (2026-11-29): the original request arrives
+// as-is — original method, original path — plus the vercel-forwarded-*
+// headers and the OIDC token. The Host header is the forwardURL's host.
+func (h *harness) post(t *testing.T, tok, body string, headers map[string]string) *http.Response {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/refunds", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/refunds", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set(vercel.HdrOIDCToken, token)
+	req.Header.Set(vercel.HdrOIDCToken, tok)
 	req.Header.Set(vercel.HdrForwardedHost, "api.stripe.com")
 	req.Header.Set(vercel.HdrForwardedPath, "/v1/refunds")
-	req.Header.Set(vercel.HdrForwardedScheme, "https")
+	// The local recorder speaks plain HTTP, so the forwarded scheme is http
+	// (the firewall reports the original request's scheme; https upstreams
+	// send https and the forwarder dials TLS — covered in the forwarder
+	// package's own tests).
+	req.Header.Set(vercel.HdrForwardedScheme, "http")
+	req.Header.Set(vercel.HdrForwardedPort, "80")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -110,100 +207,246 @@ func forwardPost(t *testing.T, ts *httptest.Server, token string, body []byte) *
 	return resp
 }
 
-// TestM1ExitCriterion is the milestone's exit demo, executable: a forwarded
-// request gets a deterministic, policy-derived verdict using built-in rules.
-// The $12,000 refund is denied with a corrective action; the corrected $4,500
-// retry is allowed; both decisions leave receipts.
-func TestM1ExitCriterion(t *testing.T) {
-	ts, f, receiptsFile := newTestServer(t, nil)
-	tok := f.Mint("team_allowed", "proj_1", "sbx_1", "payments-agent", time.Now().Add(5*time.Minute))
+func decode(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		t.Fatalf("body must be JSON: %v", err)
+	}
+	return m
+}
 
-	// --- The $12,000 refund: denied with the corrective action. ---
-	resp := forwardPost(t, ts, tok, []byte(`{"payment_intent": "pi_8841", "amount": 12000.00}`))
+func (h *harness) receipts(t *testing.T) []receipts.Record {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.receiptsDir, "receipts.jsonl"))
+	if err != nil {
+		t.Fatalf("read receipts: %v", err)
+	}
+	var out []receipts.Record
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var r receipts.Record
+		if err := json.Unmarshal(line, &r); err != nil {
+			t.Fatalf("receipt not JSONL: %v", err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// TestM2ExitCriterion is the milestone's exit demo, executable: the $12,000
+// refund is denied with a corrective action and never reaches the upstream;
+// the corrected $4,500 retry is allowed, forwarded with the real credential
+// in place of the sandbox's placeholder, and the upstream's response is
+// relayed to the sandbox unchanged. Every decision leaves a receipt.
+func TestM2ExitCriterion(t *testing.T) {
+	h := newHarness(t, nil, "sk_live_real")
+	tok := h.token("team_allowed")
+
+	// --- The $12,000 refund: denied, nothing forwarded. ---
+	resp := h.post(t, tok, `{"payment_intent": "pi_8841", "amount": 12000.00}`, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("over-cap refund must 403, got %d", resp.StatusCode)
 	}
-	var deny map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&deny); err != nil {
-		t.Fatalf("denial body must be JSON: %v", err)
-	}
-	// Golden schema: the marketing page's 403 contract.
+	deny := decode(t, resp)
 	for _, key := range []string{"code", "rule", "reason", "corrective_action", "policy_version", "receipt"} {
 		if _, ok := deny[key]; !ok {
 			t.Fatalf("denial body missing %q: %+v", key, deny)
 		}
 	}
-	if deny["code"] != "policy_violation" {
-		t.Fatalf("code = %v, want policy_violation", deny["code"])
+	if deny["code"] != "policy_violation" || deny["rule"] != "refund.per_call_limit.tier2" {
+		t.Fatalf("wrong denial: %+v", deny)
 	}
-	if deny["rule"] != "refund.per_call_limit.tier2" {
-		t.Fatalf("rule = %v", deny["rule"])
-	}
-	if !bytes.Contains([]byte(deny["receipt"].(string)), []byte("rcpt_")) {
+	if !strings.Contains(deny["receipt"].(string), "rcpt_") {
 		t.Fatalf("receipt id malformed: %v", deny["receipt"])
+	}
+	if hits, _, _ := h.up.snapshot(); hits != 0 {
+		t.Fatalf("a denied request must never reach the upstream, got %d hits", hits)
 	}
 
 	// --- Determinism: identical request ⇒ identical verdict fields. ---
-	resp2 := forwardPost(t, ts, tok, []byte(`{"payment_intent": "pi_8841", "amount": 12000.00}`))
-	if resp2.StatusCode != http.StatusForbidden {
-		t.Fatalf("replay must also 403, got %d", resp2.StatusCode)
-	}
-	var deny2 map[string]any
-	_ = json.NewDecoder(resp2.Body).Decode(&deny2)
+	resp2 := h.post(t, tok, `{"payment_intent": "pi_8841", "amount": 12000.00}`, nil)
+	deny2 := decode(t, resp2)
 	for _, key := range []string{"code", "rule", "reason", "corrective_action", "policy_version"} {
 		if deny[key] != deny2[key] {
 			t.Fatalf("verdict not deterministic on %q: %v vs %v", key, deny[key], deny2[key])
 		}
 	}
 
-	// --- The corrected retry: allowed. ---
-	resp3 := forwardPost(t, ts, tok, []byte(`{"payment_intent": "pi_8841", "amount": 4500.00}`))
+	// --- The corrected retry: allowed, forwarded, relayed. ---
+	resp3 := h.post(t, tok, `{"payment_intent": "pi_8841", "amount": 4500.00}`, map[string]string{
+		"Authorization":         "Bearer sk_test_placeholder",
+		"Stripe-Account":        "acct_1",
+		"Vercel-Forwarded-Host": "api.stripe.com",
+	})
 	if resp3.StatusCode != http.StatusOK {
-		t.Fatalf("in-bounds retry must 200 (M1 allow envelope), got %d", resp3.StatusCode)
+		body, _ := io.ReadAll(resp3.Body)
+		t.Fatalf("in-bounds retry must relay the upstream's 200, got %d: %s", resp3.StatusCode, body)
 	}
-	var allow map[string]any
-	if err := json.NewDecoder(resp3.Body).Decode(&allow); err != nil {
-		t.Fatalf("allow body must be JSON: %v", err)
+	relayed := decode(t, resp3)
+	if relayed["id"] != "re_123" || relayed["object"] != "refund" {
+		t.Fatalf("the upstream response must be relayed unchanged, got %+v", relayed)
 	}
-	if allow["verdict"] != "allow" || allow["code"] != "ok" {
-		t.Fatalf("allow envelope wrong: %+v", allow)
+	if resp3.Header.Get("Request-Id") != "req_upstream_1" {
+		t.Fatal("upstream response headers must be relayed")
+	}
+
+	hits, upReq, upBody := h.up.snapshot()
+	if hits != 1 {
+		t.Fatalf("exactly the allowed request must reach the upstream, got %d hits", hits)
+	}
+	if got := upReq.Header.Get("Authorization"); got != "Bearer sk_live_real" {
+		t.Fatalf("the upstream must receive the resolved credential, got %q", got)
+	}
+	if upReq.Header.Get("Stripe-Account") != "acct_1" {
+		t.Fatal("ordinary sandbox headers must pass through")
+	}
+	if upReq.Header.Get("Vercel-Forwarded-Host") != "" {
+		t.Fatal("the firewall's forwarding headers must not reach the upstream")
+	}
+	if upReq.Host != "api.stripe.com" {
+		t.Fatalf("the upstream Host must be the SNI, got %q", upReq.Host)
+	}
+	if upBody != `{"payment_intent": "pi_8841", "amount": 4500.00}` {
+		t.Fatalf("the body must reach the upstream byte-for-byte, got %q", upBody)
 	}
 
 	// --- Every decision left a receipt. ---
-	data, err := os.ReadFile(receiptsFile)
-	if err != nil {
-		t.Fatalf("read receipts: %v", err)
+	all := h.receipts(t)
+	if len(all) != 3 {
+		t.Fatalf("expected 3 receipts (deny, deny, allow), got %d", len(all))
 	}
-	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 receipts (deny, deny, allow), got %d", len(lines))
-	}
-	var first receipts.Record
-	if err := json.Unmarshal(lines[0], &first); err != nil {
-		t.Fatalf("receipt not JSONL: %v", err)
-	}
+	first := all[0]
 	if first.Code != "policy_violation" || first.Rule != "refund.per_call_limit.tier2" || first.Arguments["amount"] != 12000.0 {
 		t.Fatalf("receipt content wrong: %+v", first)
 	}
 	if first.Identity.Account != "team_allowed" || first.Identity.Agent != "payments-agent" {
 		t.Fatalf("receipt identity missing: %+v", first.Identity)
 	}
-	var third receipts.Record
-	if err := json.Unmarshal(lines[2], &third); err != nil {
-		t.Fatalf("receipt not JSONL: %v", err)
+	if first.UpstreamStatus != 0 {
+		t.Fatalf("a denied request has no upstream status, got %d", first.UpstreamStatus)
 	}
+	third := all[2]
 	if third.Verdict != "allow" || third.Code != "ok" {
 		t.Fatalf("allow receipt wrong: %+v", third)
+	}
+	if third.UpstreamStatus != http.StatusOK {
+		t.Fatalf("the allow receipt must record the upstream status, got %d", third.UpstreamStatus)
+	}
+}
+
+func TestUnresolvableCredentialDeniesFailClosed(t *testing.T) {
+	// The provider knows no secret named STRIPE_KEY, so the placeholder in
+	// inject_headers cannot resolve after the allow verdict.
+	// The mapping references a secret the (in-memory) provider does not hold.
+	h2 := newHarness(t, func(c *core.Config) {
+		c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer EXGRESS_VAULT_MISSING"}
+		c.Credentials.Static.Env["MISSING"] = "EXG_TEST_MISSING" // satisfies config validation
+	}, "sk_live_real")
+	resp := h2.post(t, h2.token("team_allowed"), `{"amount": 4500}`, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("an unresolvable credential must 403, got %d", resp.StatusCode)
+	}
+	body := decode(t, resp)
+	if body["code"] != "credential_unavailable" {
+		t.Fatalf("code = %v, want credential_unavailable", body["code"])
+	}
+	if body["rule"] != "credential.MISSING" {
+		t.Fatalf("the rule must name the unresolved secret, got %v", body["rule"])
+	}
+	if hits, _, _ := h2.up.snapshot(); hits != 0 {
+		t.Fatal("a request whose credential cannot resolve must never reach the upstream")
+	}
+	if strings.Contains(body["reason"].(string), "sk_live_real") {
+		t.Fatal("no secret value may appear in a denial reason")
+	}
+}
+
+func TestEmptyCredentialIsNeverInjected(t *testing.T) {
+	h := newHarness(t, nil, "")
+	resp := h.post(t, h.token("team_allowed"), `{"amount": 4500}`, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("an empty credential must deny rather than be injected, got %d", resp.StatusCode)
+	}
+	if hits, _, _ := h.up.snapshot(); hits != 0 {
+		t.Fatal("a request with an empty credential must never reach the upstream")
+	}
+}
+
+func TestUpstreamUnavailableIs502WithReceipt(t *testing.T) {
+	h := newHarness(t, nil, "sk_live_real")
+	// Kill the upstream so the dial fails.
+	h.up.srv.Close()
+
+	resp := h.post(t, h.token("team_allowed"), `{"amount": 4500}`, nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("an unreachable upstream must 502, got %d", resp.StatusCode)
+	}
+	body := decode(t, resp)
+	if body["code"] != "upstream_unavailable" {
+		t.Fatalf("code = %v, want upstream_unavailable", body["code"])
+	}
+	if !strings.Contains(body["receipt"].(string), "rcpt_") {
+		t.Fatal("the 502 must carry a receipt id")
+	}
+	all := h.receipts(t)
+	last := all[len(all)-1]
+	if last.Code != "upstream_unavailable" || last.UpstreamStatus != 0 {
+		t.Fatalf("the receipt must record the outage, got %+v", last)
+	}
+}
+
+func TestUpstreamErrorStatusIsRelayedAndReceipted(t *testing.T) {
+	h := newHarness(t, nil, "sk_live_real")
+	h.up.setStatus(http.StatusPaymentRequired, `{"error":{"type":"card_error","message":"Insufficient funds"}}`)
+
+	resp := h.post(t, h.token("team_allowed"), `{"amount": 4500}`, nil)
+	if resp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("the upstream's error status is its answer and must be relayed, got %d", resp.StatusCode)
+	}
+	relayed := decode(t, resp)
+	if relayed["error"] == nil {
+		t.Fatalf("the upstream error body must be relayed unchanged, got %+v", relayed)
+	}
+	all := h.receipts(t)
+	last := all[len(all)-1]
+	// The policy allowed it; the upstream declined. The receipt says both.
+	if last.Verdict != "allow" || last.UpstreamStatus != http.StatusPaymentRequired {
+		t.Fatalf("receipt must pair the allow verdict with the upstream status, got %+v", last)
+	}
+}
+
+func TestShadowModeForwardsWouldHaveDenial(t *testing.T) {
+	h := newHarness(t, func(c *core.Config) { c.Shadow = true }, "sk_live_real")
+
+	// Over the cap, but shadow mode does not enforce: forwarded as allowed.
+	resp := h.post(t, h.token("team_allowed"), `{"amount": 12000}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("shadow mode must forward a would-have denial, got %d", resp.StatusCode)
+	}
+	if relayed := decode(t, resp); relayed["id"] != "re_123" {
+		t.Fatalf("the upstream response must be relayed in shadow mode, got %+v", relayed)
+	}
+	hits, upReq, _ := h.up.snapshot()
+	if hits != 1 || upReq.Header.Get("Authorization") != "Bearer sk_live_real" {
+		t.Fatalf("shadow mode must forward with the real credential injected, hits=%d", hits)
+	}
+	all := h.receipts(t)
+	last := all[len(all)-1]
+	if !last.Shadow || last.Verdict != "deny" || last.Rule != "refund.per_call_limit.tier2" {
+		t.Fatalf("the shadow receipt must carry the would-have verdict, got %+v", last)
+	}
+	if last.UpstreamStatus != http.StatusOK {
+		t.Fatalf("the shadow receipt must record that the request was forwarded, got %d", last.UpstreamStatus)
 	}
 }
 
 func TestUnmappedFailsClosed(t *testing.T) {
-	ts, f, _ := newTestServer(t, nil)
-	tok := f.Mint("team_allowed", "p", "s", "a", time.Now().Add(5*time.Minute))
-
-	// Original-path form, as the firewall forwards it.
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/other", nil)
-	req.Header.Set(vercel.HdrOIDCToken, tok)
+	h := newHarness(t, nil, "sk_live_real")
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/other", nil)
+	req.Header.Set(vercel.HdrOIDCToken, h.token("team_allowed"))
 	req.Header.Set(vercel.HdrForwardedHost, "api.unmapped.example.com")
 	req.Header.Set(vercel.HdrForwardedPath, "/v1/other")
 	resp, err := http.DefaultClient.Do(req)
@@ -214,18 +457,14 @@ func TestUnmappedFailsClosed(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("unmapped host must 403, got %d", resp.StatusCode)
 	}
-	var body map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&body)
-	if body["code"] != "unmapped" {
+	if body := decode(t, resp); body["code"] != "unmapped" {
 		t.Fatalf("code = %v, want unmapped", body["code"])
 	}
 }
 
 func TestUnauthorizedIs401AndReceipted(t *testing.T) {
-	ts, _, receiptsFile := newTestServer(t, nil)
-
-	// Original-path form, as the firewall forwards it — token stripped.
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/refunds", nil)
+	h := newHarness(t, nil, "sk_live_real")
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/refunds", nil)
 	req.Header.Set(vercel.HdrForwardedHost, "api.stripe.com")
 	req.Header.Set(vercel.HdrForwardedPath, "/v1/refunds")
 	resp, err := http.DefaultClient.Do(req)
@@ -237,37 +476,14 @@ func TestUnauthorizedIs401AndReceipted(t *testing.T) {
 		t.Fatalf("missing token must 401, got %d", resp.StatusCode)
 	}
 	// Even a request that never reached policy leaves a receipt.
-	data, err := os.ReadFile(receiptsFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(data, []byte(`"unauthorized"`)) {
-		t.Fatal("unauthorized request must leave a receipt")
-	}
-}
-
-func TestShadowModeRespondsAllowedWithWouldHaveVerdict(t *testing.T) {
-	ts, f, _ := newTestServer(t, func(c *core.Config) { c.Shadow = true })
-	tok := f.Mint("team_allowed", "p", "s", "a", time.Now().Add(5*time.Minute))
-
-	resp := forwardPost(t, ts, tok, []byte(`{"amount": 12000.00}`))
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("shadow mode must not enforce, got %d", resp.StatusCode)
-	}
-	var body map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&body)
-	if body["code"] != "shadow" || body["rule"] != "refund.per_call_limit.tier2" {
-		t.Fatalf("shadow response must carry the would-have verdict: %+v", body)
-	}
-	if v, _ := body["note"].(string); v == "" {
-		t.Fatal("shadow response must note that enforcement is off")
+	all := h.receipts(t)
+	if len(all) != 1 || all[0].Code != "unauthorized" {
+		t.Fatalf("unauthorized request must leave a receipt, got %+v", all)
 	}
 }
 
 func TestHookEvaluatorEndToEnd(t *testing.T) {
-	// The M1 contract test's other side: the gateway pointed at an external
-	// evaluator (the hook) enforces the evaluator's verdicts. Fail-closed on
-	// outage is covered in policy tests; here the evaluator is reachable.
+	// The hook's verdict drives the action path: deny → 403, allow → forward.
 	ev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in policy.HookRequest
 		_ = json.NewDecoder(r.Body).Decode(&in)
@@ -284,24 +500,51 @@ func TestHookEvaluatorEndToEnd(t *testing.T) {
 	}))
 	t.Cleanup(ev.Close)
 
-	ts, f, _ := newTestServer(t, func(c *core.Config) {
+	h := newHarness(t, func(c *core.Config) {
 		c.EvaluatorURL = ev.URL
 		c.EvaluatorTimeoutMS = 2000
-	})
-	tok := f.Mint("team_allowed", "p", "s", "a", time.Now().Add(5*time.Minute))
+	}, "sk_live_real")
+	tok := h.token("team_allowed")
 
-	resp := forwardPost(t, ts, tok, []byte(`{"amount": 12000.00}`))
+	resp := h.post(t, tok, `{"amount": 12000.00}`, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("hook deny must 403, got %d", resp.StatusCode)
 	}
-	var deny map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&deny)
-	if deny["rule"] != "semantic.refund_cap" || deny["policy_version"] != "policy-v1" {
+	if deny := decode(t, resp); deny["rule"] != "semantic.refund_cap" || deny["policy_version"] != "policy-v1" {
 		t.Fatalf("hook verdict fields lost in rendering: %+v", deny)
 	}
 
-	resp2 := forwardPost(t, ts, tok, []byte(`{"amount": 4500.00}`))
-	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("hook allow must 200, got %d", resp2.StatusCode)
+	resp2 := h.post(t, tok, `{"amount": 4500.00}`, nil)
+	if resp2.StatusCode != http.StatusOK || decode(t, resp2)["id"] != "re_123" {
+		t.Fatalf("hook allow must forward and relay, got %d", resp2.StatusCode)
+	}
+	all := h.receipts(t)
+	if last := all[len(all)-1]; last.SnapshotID != "snap-7" || last.UpstreamStatus != 200 {
+		t.Fatalf("the forwarded receipt must carry the hook's snapshot and the upstream status, got %+v", last)
+	}
+}
+
+func TestForwardNeverLeaksTheSandboxCredential(t *testing.T) {
+	h := newHarness(t, nil, "sk_live_real")
+	resp := h.post(t, h.token("team_allowed"), `{"amount": 4500}`, map[string]string{
+		"Authorization": "Bearer sk_test_placeholder",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected a relayed 200, got %d", resp.StatusCode)
+	}
+	hits, upReq, _ := h.up.snapshot()
+	if hits != 1 || upReq == nil {
+		t.Fatalf("expected exactly one upstream request, got %d", hits)
+	}
+	auth := strings.Join(upReq.Header.Values("Authorization"), ",")
+	if auth != "Bearer sk_live_real" {
+		t.Fatalf("exactly the injected Authorization must reach the upstream, got %q", auth)
+	}
+	// And the receipt never carries any credential, either side's.
+	for _, r := range h.receipts(t) {
+		b, _ := json.Marshal(r)
+		if bytes.Contains(b, []byte("sk_live_real")) || bytes.Contains(b, []byte("sk_test_placeholder")) {
+			t.Fatalf("a credential appeared in a receipt: %s", b)
+		}
 	}
 }

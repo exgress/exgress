@@ -1,11 +1,14 @@
 // Package server wires the pipeline together: vendor adapter → mapping →
-// argument extraction → policy evaluation → response rendering → receipt.
-// Every deny exit writes its receipt before responding; there is no code path
-// that answers a request without recording it.
+// argument extraction → policy evaluation → credential injection → upstream
+// forwarding → response rendering → receipt.
+//
+// Every exit writes its receipt; there is no code path that answers a request
+// without recording it.
 package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -15,6 +18,8 @@ import (
 
 	"github.com/exgress/exgress/internal/adapter/vercel"
 	"github.com/exgress/exgress/internal/core"
+	"github.com/exgress/exgress/internal/credentials"
+	"github.com/exgress/exgress/internal/forwarder"
 	"github.com/exgress/exgress/internal/policy"
 	"github.com/exgress/exgress/internal/receipts"
 )
@@ -27,16 +32,25 @@ type Server struct {
 	adapter   *vercel.Adapter
 	evaluator policy.Evaluator
 	receipts  *receipts.Writer
+	resolver  *credentials.Resolver
+	fwd       *forwarder.Forwarder
 }
 
 // New builds the server around one config. The vercel adapter is constructed
-// here because it is stateless configuration plus a JWKS cache.
-func New(cfg core.Config, evaluator policy.Evaluator, rec *receipts.Writer) *Server {
+// here because it is stateless configuration plus a JWKS cache. A nil
+// resolver means no credential provider is configured: static injected
+// header values still work, placeholders deny.
+func New(cfg core.Config, evaluator policy.Evaluator, rec *receipts.Writer, resolver *credentials.Resolver) *Server {
+	if resolver == nil {
+		resolver = credentials.NewResolver(cfg.PlaceholderPrefix())
+	}
 	return &Server{
 		cfg:       cfg,
 		adapter:   vercel.New(cfg),
 		evaluator: evaluator,
 		receipts:  rec,
+		resolver:  resolver,
+		fwd:       forwarder.New(forwarder.Options{}),
 	}
 }
 
@@ -68,22 +82,22 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	// buffering over the limit.
 	body, _ := io.ReadAll(io.LimitReader(r.Body, core.MaxBodyBytes+1))
 	if len(body) > core.MaxBodyBytes {
-		s.finish(w, r, start, core.Identity{}, nil, core.Mapping{},
+		s.deny(w, start, core.Identity{}, nil, core.Mapping{},
 			core.NewDeny(core.CodeBodyTooLarge, bigBodyMsg(len(body))), nil)
 		return
 	}
 
-	// 1. Vendor boundary: OIDC verification + normalization + Host pinning.
+	// 1. Vendor boundary: OIDC verification + normalization.
 	ident, rec, d := s.adapter.VerifyAndNormalize(r, body)
 	if !d.Allowed() {
-		s.finish(w, r, start, ident, nil, core.Mapping{}, d, nil)
+		s.deny(w, start, ident, nil, core.Mapping{}, d, nil)
 		return
 	}
 
 	// 2. Mapping: no policy for this host/path/method ⇒ fail closed.
 	mapping, ok := s.cfg.MapRequest(&rec)
 	if !ok {
-		s.finish(w, r, start, ident, &rec, core.Mapping{},
+		s.deny(w, start, ident, &rec, core.Mapping{},
 			core.NewDeny(core.CodeUnmapped, unmappedMsg(rec.Host, rec.Method, rec.Path)), nil)
 		return
 	}
@@ -91,65 +105,44 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	// 3. Argument extraction: configured pointers must resolve.
 	query, err := url.ParseQuery(rec.Query)
 	if err != nil {
-		s.finish(w, r, start, ident, &rec, mapping,
+		s.deny(w, start, ident, &rec, mapping,
 			core.NewDeny(core.CodeMalformedBody, "request query string is malformed: "+err.Error()), nil)
 		return
 	}
 	args, d, _ := core.ExtractArguments(mapping, body, query)
 	if !d.Allowed() {
-		s.finish(w, r, start, ident, &rec, mapping, d, nil)
+		s.deny(w, start, ident, &rec, mapping, d, nil)
 		return
 	}
 
 	// 4. Policy verdict.
 	d = s.evaluator.Evaluate(ident, &rec, mapping, args)
 
-	s.finish(w, r, start, ident, &rec, mapping, d, args)
+	// 5. Shadow mode: record the would-have verdict, then forward as if
+	// allowed. Enforce mode denies here.
+	if !d.Allowed() {
+		if !s.cfg.Shadow {
+			s.deny(w, start, ident, &rec, mapping, d, args)
+			return
+		}
+		s.forward(w, r, start, ident, &rec, mapping, d, args, true)
+		return
+	}
+
+	s.forward(w, r, start, ident, &rec, mapping, d, args, false)
 }
 
-// finish renders the decision and writes its receipt. It is the single exit
-// path of the pipeline: response and receipt always agree because both are
-// produced here.
-func (s *Server) finish(w http.ResponseWriter, r *http.Request, start time.Time, ident core.Identity, rec *core.RequestRecord, mapping core.Mapping, d core.Decision, args map[string]any) {
-	latency := float64(time.Since(start).Microseconds()) / 1000.0
+// deny writes the receipt and renders a structured denial. The receipt is
+// written before the response so a crash between the two can only under-
+// report a response, never produce an unrecorded one.
+func (s *Server) deny(w http.ResponseWriter, start time.Time, ident core.Identity, rec *core.RequestRecord, mapping core.Mapping, d core.Decision, args map[string]any) {
+	latency := time.Since(start)
 	id := receipts.NewID()
+	s.writeReceipt(id, start, latency, ident, rec, mapping.Tool, d, s.cfg.Shadow, args, 0)
+	s.renderDeny(w, d, id)
+}
 
-	var tool string
-	if mapping.Tool != "" {
-		tool = mapping.Tool
-	}
-
-	// Shadow mode: record the would-have verdict, respond as allowed. In M1
-	// (no upstream forwarding yet) the allow response carries the shadow note
-	// explicitly; M2 replaces the response path with inject + forward + relay.
-	if s.cfg.Shadow && !d.Allowed() {
-		s.writeReceipt(id, start, ident, rec, tool, d, true, latency, args)
-		s.writeJSON(w, http.StatusOK, allowBody{
-			Code:          "shadow",
-			Verdict:       core.Allow,
-			Rule:          d.Rule,
-			Reason:        d.Reason,
-			PolicyVersion: d.PolicyVersion,
-			Receipt:       id,
-			Note:          "shadow mode: this request would have been denied; enforcement is off",
-		})
-		return
-	}
-
-	s.writeReceipt(id, start, ident, rec, tool, d, s.cfg.Shadow, latency, args)
-
-	if d.Allowed() {
-		s.writeJSON(w, http.StatusOK, allowBody{
-			Code:          d.Code,
-			Verdict:       core.Allow,
-			Rule:          d.Rule,
-			PolicyVersion: d.PolicyVersion,
-			SnapshotID:    d.SnapshotID,
-			Receipt:       id,
-		})
-		return
-	}
-
+func (s *Server) renderDeny(w http.ResponseWriter, d core.Decision, id string) {
 	status := http.StatusForbidden
 	if d.Code == core.CodeUnauthorized {
 		status = http.StatusUnauthorized
@@ -165,7 +158,79 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request, start time.Time,
 	})
 }
 
-func (s *Server) writeReceipt(id string, now time.Time, ident core.Identity, rec *core.RequestRecord, tool string, d core.Decision, shadow bool, latency float64, args map[string]any) {
+// forward is the action path: resolve credentials, relay upstream, record.
+// It is reached only with an allow verdict, or in shadow mode with a
+// would-have denial.
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, start time.Time, ident core.Identity, rec *core.RequestRecord, mapping core.Mapping, d core.Decision, args map[string]any, shadow bool) {
+	// 6. Credentials: resolved only now, after the verdict. Values stay
+	// byte slices end to end — a Go string's backing memory cannot be
+	// zeroed — and the forwarder zeroes them once the request is written.
+	injected := make(map[string][]byte, len(mapping.InjectHeaders))
+	for name, tmpl := range mapping.InjectHeaders {
+		res := s.resolver.Resolve(tmpl)
+		if res.Deny.Code != "" {
+			releaseAll(injected)
+			s.deny(w, start, ident, rec, mapping, res.Deny, args)
+			return
+		}
+		// res.Value's buffer becomes the injected value; the forwarder
+		// takes ownership of zeroing it.
+		injected[http.CanonicalHeaderKey(name)] = res.Value.Bytes()
+	}
+
+	// 7. Upstream.
+	decisionLatency := time.Since(start)
+	res, err := s.fwd.Forward(r.Context(), w, rec, rec.Body, injected)
+	id := receipts.NewID()
+	if err != nil {
+		if !errors.Is(err, forwarder.ErrUnavailable) {
+			// Defensive: the forwarder classifies every failure as
+			// ErrUnavailable; anything else is a bug, and still fails closed.
+			err = forwarder.ErrUnavailable
+		}
+		if res.StatusCode == 0 {
+			// No upstream response reached us, so nothing has been written:
+			// render the 502 ourselves.
+			up := core.NewDeny(core.CodeUpstreamUnavailable, "the upstream could not be reached; the request was not completed")
+			s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, up, shadow, args, 0)
+			s.writeJSON(w, http.StatusBadGateway, denyBody{
+				Code:    up.Code,
+				Reason:  up.Reason,
+				Receipt: id,
+			})
+			return
+		}
+		// An upstream response arrived but the relay broke mid-stream: the
+		// status line and part of the body are already on the wire. Record
+		// what happened; there is nothing safe left to write.
+		log.Printf("upstream relay interrupted (receipt %s): %v", id, err)
+		up := core.NewDeny(core.CodeUpstreamUnavailable, "the upstream response was interrupted before it completed")
+		s.writeReceipt(id, start, time.Since(start), ident, rec, mapping.Tool, up, shadow, args, res.StatusCode)
+		return
+	}
+
+	// 8. Success: the upstream's answer is on its way to the sandbox. The
+	// receipt records the policy verdict and the upstream status together.
+	s.writeReceipt(id, start, decisionLatency, ident, rec, mapping.Tool, d, shadow, args, res.StatusCode)
+}
+
+func releaseAll(injected map[string][]byte) {
+	for _, v := range injected {
+		for i := range v {
+			v[i] = 0
+		}
+	}
+}
+
+// SetForwarder replaces the upstream relay. Tests use it to point every
+// upstream at a local server; production keeps the pooled default.
+func (s *Server) SetForwarder(f *forwarder.Forwarder) {
+	if f != nil {
+		s.fwd = f
+	}
+}
+
+func (s *Server) writeReceipt(id string, now time.Time, latency time.Duration, ident core.Identity, rec *core.RequestRecord, tool string, d core.Decision, shadow bool, args map[string]any, upstreamStatus int) {
 	if s.receipts == nil {
 		return
 	}
@@ -192,7 +257,8 @@ func (s *Server) writeReceipt(id string, now time.Time, ident core.Identity, rec
 		PolicyVersion:    d.PolicyVersion,
 		SnapshotID:       d.SnapshotID,
 		Shadow:           shadow,
-		LatencyMS:        latency,
+		LatencyMS:        float64(latency.Microseconds()) / 1000.0,
+		UpstreamStatus:   upstreamStatus,
 	}
 	if err := s.receipts.Append(record); err != nil {
 		// Receipt write failures never change the verdict; they surface on
@@ -204,8 +270,7 @@ func (s *Server) writeReceipt(id string, now time.Time, ident core.Identity, rec
 // --- response bodies ----------------------------------------------------------
 
 // denyBody is the structured denial the sandbox-side agent consumes. This
-// schema is the hook protocol's verdict surface and the marketing page's 403
-// copy; golden-tested.
+// schema is the hook protocol's verdict surface; golden-tested.
 type denyBody struct {
 	Code             string `json:"code"`
 	Rule             string `json:"rule,omitempty"`
@@ -214,17 +279,6 @@ type denyBody struct {
 	PolicyVersion    string `json:"policy_version,omitempty"`
 	SnapshotID       string `json:"snapshot_id,omitempty"`
 	Receipt          string `json:"receipt"`
-}
-
-type allowBody struct {
-	Code          string       `json:"code"`
-	Verdict       core.Verdict `json:"verdict"`
-	Rule          string       `json:"rule,omitempty"`
-	Reason        string       `json:"reason,omitempty"`
-	PolicyVersion string       `json:"policy_version,omitempty"`
-	SnapshotID    string       `json:"snapshot_id,omitempty"`
-	Receipt       string       `json:"receipt"`
-	Note          string       `json:"note,omitempty"` // M1: shadow / allow-path notices
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, body any) {

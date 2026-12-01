@@ -3,6 +3,8 @@ package forwarder
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -82,7 +84,7 @@ func (u *upstream) count() int {
 
 // run forwards one record through a fresh forwarder and returns the
 // sandbox-side response recorder and the forward result.
-func run(t *testing.T, rec *core.RequestRecord, body []byte, injected http.Header) (*httptest.ResponseRecorder, Result, error) {
+func run(t *testing.T, rec *core.RequestRecord, body []byte, injected map[string][]byte) (*httptest.ResponseRecorder, Result, error) {
 	t.Helper()
 	f := New(Options{UpstreamTimeout: 5 * time.Second})
 	w := httptest.NewRecorder()
@@ -100,7 +102,7 @@ func TestForwardSetsHostHeaderToTheSNI(t *testing.T) {
 		OriginalHost: "gateway.example.com",
 		Headers:      map[string]string{"Authorization": "Bearer placeholder"},
 	}
-	w, res, err := run(t, rec, []byte(`{"amount":4500}`), http.Header{"Authorization": {"Bearer sk_live_real"}})
+	w, res, err := run(t, rec, []byte(`{"amount":4500}`), map[string][]byte{"Authorization": []byte("Bearer sk_live_real")})
 	if err != nil {
 		t.Fatalf("forward: %v", err)
 	}
@@ -132,9 +134,9 @@ func TestForwardReplacesInjectedHeaderAndStripsPlaceholder(t *testing.T) {
 			"Content-Length":            "999",
 		},
 	}
-	w, _, err := run(t, rec, []byte(`{"amount":4500}`), http.Header{
-		"Authorization": {"Bearer sk_live_real"},
-		"X-Env":         {"production"},
+	w, _, err := run(t, rec, []byte(`{"amount":4500}`), map[string][]byte{
+		"Authorization": []byte("Bearer sk_live_real"),
+		"X-Env":         []byte("production"),
 	})
 	if err != nil {
 		t.Fatalf("forward: %v", err)
@@ -182,7 +184,7 @@ func TestForwardCaseInsensitiveHeaderReplacement(t *testing.T) {
 		Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/x",
 		Headers: map[string]string{"authorization": "Bearer placeholder"},
 	}
-	if _, _, err := run(t, rec, nil, http.Header{"Authorization": {"Bearer real"}}); err != nil {
+	if _, _, err := run(t, rec, nil, map[string][]byte{"Authorization": []byte("Bearer real")}); err != nil {
 		t.Fatalf("forward: %v", err)
 	}
 	req, _ := u.last(t)
@@ -389,7 +391,7 @@ func TestForwardConcurrentRequestsAreSafe(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: fmt.Sprintf("/c/%d", i)}
-			inj := http.Header{"Authorization": {"Bearer " + fmt.Sprint(i)}}
+			inj := map[string][]byte{"Authorization": []byte("Bearer " + fmt.Sprint(i))}
 			w := httptest.NewRecorder()
 			if _, err := f.Forward(context.Background(), w, rec, []byte(fmt.Sprintf(`{"i":%d}`, i)), inj); err != nil {
 				t.Errorf("request %d: %v", i, err)
@@ -408,5 +410,92 @@ func TestForwardNothingWrittenOnBuildFailure(t *testing.T) {
 	w, _, err := run(t, rec, nil, nil)
 	if err == nil || w.Code != http.StatusOK || w.Body.Len() != 0 || len(w.Header()) != 0 {
 		t.Fatalf("a build failure must write nothing so the caller renders the 502: err=%v code=%d headers=%v", err, w.Code, w.Header())
+	}
+}
+
+func TestForwardZeroesInjectedSecretsOnEveryExit(t *testing.T) {
+	secret := []byte("Bearer sk_live_real")
+	injected := map[string][]byte{"Authorization": secret}
+
+	// Success path: the slice is zeroed after the request is written.
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/x"}
+	if _, _, err := run(t, rec, []byte(`{}`), injected); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	if !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Fatalf("the injected secret must be zeroed after a successful forward, got %q", secret)
+	}
+
+	// Failure path (unreachable upstream): zeroed too.
+	secret2 := []byte("Bearer sk_live_real")
+	rec2 := &core.RequestRecord{Method: "POST", Host: "127.0.0.1", Port: "1", Scheme: "http", Path: "/x"}
+	if _, _, err := run(t, rec2, nil, map[string][]byte{"Authorization": secret2}); err == nil {
+		t.Fatal("expected an unreachable upstream to fail")
+	}
+	if !bytes.Equal(secret2, make([]byte, len(secret2))) {
+		t.Fatalf("the injected secret must be zeroed after a failed forward, got %q", secret2)
+	}
+}
+
+// TestForwardOverTLS exercises the production transport: an https upstream
+// whose certificate is issued by a private CA the forwarder is told to
+// trust. Go's normal verification is left fully enabled — the dialed name
+// must match the certificate — so this proves the forwarder dials TLS and
+// honours the configured roots, not that it bypasses checks.
+func TestForwardOverTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil {
+			t.Error("the upstream expected a TLS connection")
+		}
+		_, _ = w.Write([]byte("tls-ok:" + r.Host))
+	}))
+	defer srv.Close()
+	srvHost, srvPort, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	f := New(Options{
+		UpstreamTimeout: 5 * time.Second,
+		// The SNI is the httptest server's own host, so the certificate
+		// Go verifies against it is the one it presented.
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+	})
+
+	// Upstream name = the cert's own name (127.0.0.1), port = the server's.
+	rec := &core.RequestRecord{
+		Method: "GET", Host: srvHost, Port: srvPort, Scheme: "https", Path: "/v1/x",
+		Headers: map[string]string{"X-Keep": "yes"},
+	}
+	w := httptest.NewRecorder()
+	res, err := f.Forward(context.Background(), w, rec, nil, map[string][]byte{"Authorization": []byte("Bearer real")})
+	if err != nil {
+		t.Fatalf("forward over TLS: %v", err)
+	}
+	if res.StatusCode != http.StatusOK || w.Body.String() != "tls-ok:"+srvHost+":"+srvPort {
+		t.Fatalf("unexpected result: status=%d body=%q", res.StatusCode, w.Body.String())
+	}
+}
+
+// TestForwardTLSRejectsUntrustedCert proves verification is not silently
+// disabled: an upstream presenting a certificate from an unknown CA must
+// fail closed as unavailable, not be trusted.
+func TestForwardTLSRejectsUntrustedCert(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("should not arrive"))
+	}))
+	defer srv.Close()
+	srvHost, srvPort, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+
+	// System roots only: the test server's self-signed cert is not trusted.
+	f := New(Options{UpstreamTimeout: 5 * time.Second})
+	rec := &core.RequestRecord{Method: "GET", Host: srvHost, Port: srvPort, Scheme: "https", Path: "/x"}
+	w := httptest.NewRecorder()
+	if _, err := f.Forward(context.Background(), w, rec, nil, nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("an untrusted upstream certificate must fail as unavailable, got %v", err)
+	}
+	if w.Body.Len() != 0 {
+		t.Fatal("nothing must be relayed from an untrusted upstream")
 	}
 }

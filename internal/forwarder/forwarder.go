@@ -10,6 +10,7 @@ package forwarder
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,14 @@ type Options struct {
 	TLSHandshakeTimeout time.Duration
 	IdleConnTimeout     time.Duration
 	MaxIdleConnsPerHost int
+	// DialContext overrides how upstream connections are opened. Tests use
+	// it to redirect every upstream to a local server while the request
+	// still carries the real SNI in its Host slot.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// TLSClientConfig customises the upstream TLS client — typically to add
+	// a private CA for upstreams inside a customer network. nil means the
+	// system roots; verification is never disabled.
+	TLSClientConfig *tls.Config
 }
 
 // DefaultUpstreamTimeout is the round-trip budget when Options leaves it
@@ -51,15 +60,20 @@ func New(opts Options) *Forwarder {
 	if timeout == 0 {
 		timeout = DefaultUpstreamTimeout
 	}
+	dial := opts.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           dial,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          200,
 		MaxIdleConnsPerHost:   positiveIntOr(opts.MaxIdleConnsPerHost, 32),
 		IdleConnTimeout:       positiveDurationOr(opts.IdleConnTimeout, 90*time.Second),
 		TLSHandshakeTimeout:   positiveDurationOr(opts.TLSHandshakeTimeout, 10*time.Second),
 		ExpectContinueTimeout: time.Second,
+		TLSClientConfig:       opts.TLSClientConfig,
 	}
 	return &Forwarder{client: &http.Client{Transport: tr, Timeout: timeout}}
 }
@@ -109,13 +123,23 @@ type Result struct {
 // that name outright, so the sandbox's credential never reaches the
 // upstream.
 //
+// Values are byte slices because header values are secrets: Forward copies
+// each into the request and then zeroes its copy of the caller's slice, so
+// the secret exists as a Go string only inside the http.Transport, for as
+// long as it takes to write the request.
+//
 // On success the response has been fully written to w and the returned
 // Result carries the upstream status. On error nothing further is written to
 // w — the caller owns rendering the failure when no status has been sent —
-// and the error wraps ErrUnavailable. Forward never reads or logs header
-// values, so the caller may release the injected secrets as soon as it
-// returns.
-func (f *Forwarder) Forward(ctx context.Context, w http.ResponseWriter, rec *core.RequestRecord, body []byte, injected http.Header) (Result, error) {
+// and the error wraps ErrUnavailable. Forward never logs header values.
+func (f *Forwarder) Forward(ctx context.Context, w http.ResponseWriter, rec *core.RequestRecord, body []byte, injected map[string][]byte) (Result, error) {
+	// Zero the caller's slices on every exit path.
+	defer func() {
+		for _, v := range injected {
+			zero(v)
+		}
+	}()
+
 	upURL, err := upstreamURL(rec)
 	if err != nil {
 		return Result{}, err
@@ -146,14 +170,8 @@ func (f *Forwarder) Forward(ctx context.Context, w http.ResponseWriter, rec *cor
 		}
 		req.Header.Add(k, v)
 	}
-	for k, vals := range injected {
-		for i, v := range vals {
-			if i == 0 {
-				req.Header.Set(k, v)
-			} else {
-				req.Header.Add(k, v)
-			}
-		}
+	for k, v := range injected {
+		req.Header.Set(k, string(v))
 	}
 	req.ContentLength = int64(len(body))
 
@@ -231,6 +249,12 @@ func isDefaultPort(scheme, port string) bool {
 
 func isVendorHeader(lowerName string) bool {
 	return strings.HasPrefix(lowerName, vendorHeaderPrefix)
+}
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }
 
 func copyResponseHeaders(dst, src http.Header) {

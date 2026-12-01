@@ -121,7 +121,9 @@ func (a *Adapter) VerifyAndNormalize(r *http.Request, body []byte) (core.Identit
 		OriginalHost: originalHost,
 		Path:         path,
 		Query:        query,
-		Headers:      map[string]string{}, // config-listed subset only; none configured in M1
+		Scheme:       r.Header.Get(HdrForwardedScheme),
+		Port:         r.Header.Get(HdrForwardedPort),
+		Headers:      clientHeaders(r.Header),
 		Body:         body,
 		BodySHA256:   sum,
 		BodySize:     len(body),
@@ -135,6 +137,22 @@ func (a *Adapter) VerifyAndNormalize(r *http.Request, body []byte) (core.Identit
 		Claims:  claims,
 	}
 	return ident, rec, core.Decision{Verdict: core.Allow, Code: core.CodeOK}
+}
+
+// clientHeaders copies the sandbox client's request headers, dropping the
+// firewall's own vercel-* headers (and the OIDC token, which is one of
+// them): they describe the sandbox-to-gateway hop and must not be forwarded
+// upstream. Values are preserved as received; for a multi-valued header the
+// first value is kept, which is what the forwarder sends.
+func clientHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vals := range h {
+		if strings.HasPrefix(strings.ToLower(k), "vercel-") || len(vals) == 0 {
+			continue
+		}
+		out[k] = vals[0]
+	}
+	return out
 }
 
 // verifyToken parses and verifies the OIDC JWT. Allowed algorithms are
