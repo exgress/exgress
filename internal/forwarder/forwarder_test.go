@@ -1,0 +1,412 @@
+package forwarder
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/exgress/exgress/internal/core"
+)
+
+// upstream is a recording upstream: it captures the last request it
+// received and answers with a canned response.
+type upstream struct {
+	srv      *httptest.Server
+	mu       sync.Mutex
+	requests []*http.Request
+	bodies   []string
+	status   int
+	body     string
+	headers  http.Header
+}
+
+func newUpstream(t *testing.T) *upstream {
+	t.Helper()
+	u := &upstream{status: http.StatusOK, body: `{"ok":true}`}
+	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.requests = append(u.requests, r.Clone(r.Context()))
+		u.bodies = append(u.bodies, string(b))
+		status, body := u.status, u.body
+		hdr := u.headers.Clone()
+		u.mu.Unlock()
+		if hdr != nil {
+			for k, vals := range hdr {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+func (u *upstream) hostPort(t *testing.T) (string, string) {
+	t.Helper()
+	h, p, err := net.SplitHostPort(strings.TrimPrefix(u.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, p
+}
+
+func (u *upstream) last(t *testing.T) (*http.Request, string) {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.requests) == 0 {
+		t.Fatal("upstream received no request")
+	}
+	return u.requests[len(u.requests)-1], u.bodies[len(u.bodies)-1]
+}
+
+func (u *upstream) count() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.requests)
+}
+
+// run forwards one record through a fresh forwarder and returns the
+// sandbox-side response recorder and the forward result.
+func run(t *testing.T, rec *core.RequestRecord, body []byte, injected http.Header) (*httptest.ResponseRecorder, Result, error) {
+	t.Helper()
+	f := New(Options{UpstreamTimeout: 5 * time.Second})
+	w := httptest.NewRecorder()
+	res, err := f.Forward(context.Background(), w, rec, body, injected)
+	return w, res, err
+}
+
+func TestForwardSetsHostHeaderToTheSNI(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	// The inbound request's Host is the gateway's own host (live-verified:
+	// the firewall rewrites it). It must never become the upstream Host.
+	rec := &core.RequestRecord{
+		Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/v1/refunds",
+		OriginalHost: "gateway.example.com",
+		Headers:      map[string]string{"Authorization": "Bearer placeholder"},
+	}
+	w, res, err := run(t, rec, []byte(`{"amount":4500}`), http.Header{"Authorization": {"Bearer sk_live_real"}})
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	if res.StatusCode != http.StatusOK || w.Code != http.StatusOK {
+		t.Fatalf("status: result=%d recorder=%d", res.StatusCode, w.Code)
+	}
+	req, _ := u.last(t)
+	if req.Host != h+":"+p {
+		t.Fatalf("upstream Host must be the SNI (+ non-default port), got %q", req.Host)
+	}
+	if got := req.Header.Get("Host"); got != "" {
+		t.Fatalf("a separate Host header must not be sent, got %q", got)
+	}
+}
+
+func TestForwardReplacesInjectedHeaderAndStripsPlaceholder(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	rec := &core.RequestRecord{
+		Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/v1/refunds",
+		Headers: map[string]string{
+			"Authorization":             "Bearer sk_test_placeholder",
+			"Content-Type":              "application/json",
+			"X-Sandbox-Sent":            "kept",
+			"Vercel-Forwarded-Host":     h,
+			"Vercel-Sandbox-Oidc-Token": "eyJhbGciOi...",
+			"Connection":                "keep-alive",
+			"Proxy-Authorization":       "Basic zzz",
+			"Content-Length":            "999",
+		},
+	}
+	w, _, err := run(t, rec, []byte(`{"amount":4500}`), http.Header{
+		"Authorization": {"Bearer sk_live_real"},
+		"X-Env":         {"production"},
+	})
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	req, body := u.last(t)
+
+	if got := req.Header.Get("Authorization"); got != "Bearer sk_live_real" {
+		t.Fatalf("Authorization must be the injected value, got %q", got)
+	}
+	if n := len(req.Header.Values("Authorization")); n != 1 {
+		t.Fatalf("the sandbox's Authorization must be replaced, not merged alongside: %d values", n)
+	}
+	if strings.Contains(strings.Join(req.Header.Values("Authorization"), ""), "placeholder") {
+		t.Fatal("the sandbox's placeholder credential reached the upstream")
+	}
+	if req.Header.Get("X-Env") != "production" {
+		t.Fatal("a static injected header must be set")
+	}
+	if req.Header.Get("X-Sandbox-Sent") != "kept" {
+		t.Fatal("an ordinary sandbox header must pass through")
+	}
+	if req.Header.Get("Content-Type") != "application/json" {
+		t.Fatal("Content-Type must pass through")
+	}
+	for _, h := range []string{"Vercel-Forwarded-Host", "Vercel-Sandbox-Oidc-Token", "Connection", "Proxy-Authorization"} {
+		if got := req.Header.Get(h); got != "" {
+			t.Fatalf("%s must not be forwarded upstream, got %q", h, got)
+		}
+	}
+	if body != `{"amount":4500}` {
+		t.Fatalf("body must pass through byte-for-byte, got %q", body)
+	}
+	if req.ContentLength != int64(len(`{"amount":4500}`)) {
+		t.Fatalf("Content-Length must describe the actual body, got %d", req.ContentLength)
+	}
+	if w.Body.String() != `{"ok":true}` || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("the upstream response must be relayed unchanged, got %q %q", w.Header(), w.Body.String())
+	}
+}
+
+func TestForwardCaseInsensitiveHeaderReplacement(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	rec := &core.RequestRecord{
+		Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/x",
+		Headers: map[string]string{"authorization": "Bearer placeholder"},
+	}
+	if _, _, err := run(t, rec, nil, http.Header{"Authorization": {"Bearer real"}}); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	req, _ := u.last(t)
+	vals := req.Header.Values("Authorization")
+	if len(vals) != 1 || vals[0] != "Bearer real" {
+		t.Fatalf("header replacement must be case-insensitive, got %v", vals)
+	}
+}
+
+func TestForwardPassesPathAndQueryVerbatim(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	rec := &core.RequestRecord{
+		Method: "GET", Host: h, Port: p, Scheme: "http",
+		Path: "/v1/customers/a%2Fb", Query: "limit=10&scope=a%20b&x=%2F",
+	}
+	if _, _, err := run(t, rec, nil, nil); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	req, _ := u.last(t)
+	if req.URL.EscapedPath() != "/v1/customers/a%2Fb" {
+		t.Fatalf("an encoded path must not be re-encoded, got %q", req.URL.EscapedPath())
+	}
+	if req.URL.RawQuery != "limit=10&scope=a%20b&x=%2F" {
+		t.Fatalf("the query must pass through verbatim, got %q", req.URL.RawQuery)
+	}
+}
+
+func TestForwardDropsDefaultPort(t *testing.T) {
+	u := newUpstream(t)
+	h, _ := u.hostPort(t)
+	// A forwarded port of 443 on an https scheme is the default and must
+	// not appear in the authority. (The request itself is not sent in this
+	// test: there is no TLS upstream; only the URL is asserted.)
+	rec := &core.RequestRecord{Method: "GET", Host: h, Port: "443", Scheme: "https", Path: "/x"}
+	ur, err := upstreamURL(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ur.Host != h || ur.String() != "https://"+h+"/x" {
+		t.Fatalf("a default port must be dropped from the authority, got %q", ur.String())
+	}
+	rec.Port = "8443"
+	ur, _ = upstreamURL(rec)
+	if ur.Host != h+":8443" {
+		t.Fatalf("a non-default port must be kept, got %q", ur.Host)
+	}
+}
+
+func TestForwardDefaultsToHTTPSandRejectsOtherSchemes(t *testing.T) {
+	u := newUpstream(t)
+	rec := &core.RequestRecord{Method: "GET", Host: "api.example.com", Path: "/x"}
+	ur, err := upstreamURL(rec)
+	if err != nil || ur.Scheme != "https" {
+		t.Fatalf("an empty scheme must default to https, got %v %v", ur, err)
+	}
+	rec.Scheme = "ftp"
+	if _, err := upstreamURL(rec); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a non-http(s) scheme must be rejected before any network call, got %v", err)
+	}
+	if u.count() != 0 {
+		t.Fatal("a rejected scheme must not reach any upstream")
+	}
+}
+
+func TestForwardRelaysNon2xxStatusesUnchanged(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	u.status = http.StatusPaymentRequired
+	u.body = `{"error":{"code":"card_error"}}`
+	u.headers = http.Header{"Request-Id": {"req_123"}, "Connection": {"keep-alive"}}
+	rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/v1/refunds"}
+	w, res, err := run(t, rec, []byte(`{}`), nil)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	if res.StatusCode != http.StatusPaymentRequired || w.Code != http.StatusPaymentRequired {
+		t.Fatalf("an upstream error status is the upstream's answer and must be relayed: result=%d recorder=%d", res.StatusCode, w.Code)
+	}
+	if w.Body.String() != `{"error":{"code":"card_error"}}` {
+		t.Fatalf("the upstream error body must be relayed unchanged, got %q", w.Body.String())
+	}
+	if w.Header().Get("Request-Id") != "req_123" {
+		t.Fatal("upstream response headers must be relayed")
+	}
+	if w.Header().Get("Connection") != "" {
+		t.Fatal("hop-by-hop response headers must not be relayed")
+	}
+}
+
+func TestForwardRelaysLargeBodyAsStream(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	big := bytes.Repeat([]byte("0123456789"), 200<<10/10) // 200KB
+	u.body = string(big)
+	rec := &core.RequestRecord{Method: "GET", Host: h, Port: p, Scheme: "http", Path: "/big"}
+	w, _, err := run(t, rec, nil, nil)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	if !bytes.Equal(w.Body.Bytes(), big) {
+		t.Fatalf("a large body must be relayed intact: got %d bytes, want %d", w.Body.Len(), len(big))
+	}
+}
+
+func TestForwardUpstreamUnreachableIs502NotAllow(t *testing.T) {
+	// Nothing listens on this port.
+	c, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := c.Addr().String()
+	c.Close()
+	h, p, _ := net.SplitHostPort(deadAddr)
+
+	rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: "/v1/refunds"}
+	w, res, err := run(t, rec, []byte(`{}`), nil)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("an unreachable upstream must wrap ErrUnavailable, got %v", err)
+	}
+	if res.StatusCode != 0 {
+		t.Fatalf("no upstream status must be reported, got %d", res.StatusCode)
+	}
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Fatalf("nothing must be written when no upstream response exists, so the caller can render the 502: code=%d body=%q", w.Code, w.Body.String())
+	}
+	// The error names the upstream host but never a URL with a query.
+	if !strings.Contains(err.Error(), h) {
+		t.Fatalf("the error should let the operator identify the upstream: %v", err)
+	}
+	rec.Query = "secret=data"
+	_, _, err = run(t, rec, nil, nil)
+	if err != nil && strings.Contains(err.Error(), "secret=data") {
+		t.Fatalf("the query must not leak into the error text: %v", err)
+	}
+}
+
+func TestForwardTimeoutIsUnavailable(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	h, p, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+
+	f := New(Options{UpstreamTimeout: 50 * time.Millisecond})
+	rec := &core.RequestRecord{Method: "GET", Host: h, Port: p, Scheme: "http", Path: "/slow"}
+	w := httptest.NewRecorder()
+	_, err := f.Forward(context.Background(), w, rec, nil, nil)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a timeout must wrap ErrUnavailable, got %v", err)
+	}
+}
+
+func TestForwardRejectsEmptyHost(t *testing.T) {
+	rec := &core.RequestRecord{Method: "GET", Host: "", Path: "/x"}
+	if _, err := upstreamURL(rec); err == nil {
+		t.Fatal("an empty SNI must be rejected")
+	}
+}
+
+func TestForwardRejectsInvalidPath(t *testing.T) {
+	rec := &core.RequestRecord{Method: "GET", Host: "api.example.com", Path: "not a path"}
+	if _, err := upstreamURL(rec); err == nil {
+		t.Fatal("a path that is not a valid request-target must be rejected before any network call")
+	}
+}
+
+func TestForwardReusesConnections(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	var conns int32
+	var mu sync.Mutex
+	u.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		if s == http.StateNew {
+			conns++
+		}
+	}
+	f := New(Options{UpstreamTimeout: 5 * time.Second})
+	rec := &core.RequestRecord{Method: "GET", Host: h, Port: p, Scheme: "http", Path: "/x"}
+	for i := 0; i < 10; i++ {
+		if _, err := f.Forward(context.Background(), httptest.NewRecorder(), rec, nil, nil); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	n := conns
+	mu.Unlock()
+	if n >= 10 {
+		t.Fatalf("expected the keep-alive pool to reuse connections, saw %d new connections for 10 requests", n)
+	}
+}
+
+func TestForwardConcurrentRequestsAreSafe(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	f := New(Options{UpstreamTimeout: 5 * time.Second})
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: fmt.Sprintf("/c/%d", i)}
+			inj := http.Header{"Authorization": {"Bearer " + fmt.Sprint(i)}}
+			w := httptest.NewRecorder()
+			if _, err := f.Forward(context.Background(), w, rec, []byte(fmt.Sprintf(`{"i":%d}`, i)), inj); err != nil {
+				t.Errorf("request %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if u.count() != 40 {
+		t.Fatalf("every request must reach the upstream, got %d", u.count())
+	}
+}
+
+func TestForwardNothingWrittenOnBuildFailure(t *testing.T) {
+	rec := &core.RequestRecord{Method: "GET", Host: "api.example.com", Path: "bad path"}
+	w := httptest.NewRecorder()
+	w, _, err := run(t, rec, nil, nil)
+	if err == nil || w.Code != http.StatusOK || w.Body.Len() != 0 || len(w.Header()) != 0 {
+		t.Fatalf("a build failure must write nothing so the caller renders the 502: err=%v code=%d headers=%v", err, w.Code, w.Header())
+	}
+}
