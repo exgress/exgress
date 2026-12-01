@@ -1,0 +1,103 @@
+# exgress example configuration.
+#
+# Copy to exgress.yaml and edit. Unknown keys are hard errors: silently
+# accepted configuration is a fail-open bug.
+
+# The gateway's public URL. The vendor OIDC token's aud claim pins to this —
+# choose it once; moving the gateway means updating the sandbox networkPolicy.
+forward_url: https://gateway.example.com/v1/vendors/vercel/forward
+
+# Vercel's OIDC signing keys. The gateway refuses to start serving traffic it
+# cannot verify.
+jwks_url: https://vercel.com/.well-known/jwks.json
+
+# Only these Vercel teams may use this gateway. Unset is invalid; an empty
+# list admits no one.
+allowed_teams:
+  - team_your_team_id
+
+# Receipts: every decision — allow, deny, or shadow — is appended here.
+# No raw bodies, no secrets, ever.
+receipts_path: /var/lib/exgress/receipts.jsonl
+policy_version: exgress-example-1
+
+# Leave evaluator_url empty for standalone mode (built-in rules only).
+# Point it at any service implementing docs/hook-spec.md — an OPA server
+# (see evaluator_mode: opa below) or your own evaluator — to get richer
+# policy. The hook protocol is the only contract.
+# evaluator_url: https://evaluator.internal.example.com
+# evaluator_token: set-me-via-env-not-this-file
+# evaluator_mode: native          # native (default) | opa
+# evaluator_opa_path: exgress/policy/verdict   # opa mode only
+evaluator_timeout_ms: 250
+
+# Shadow mode: evaluate and record, never enforce. Start here.
+# shadow: true
+
+listen_addr: ":8080"
+
+# --- Credentials (injected only after an allow verdict) -------------------
+#
+# Upstream requests never carry what the sandbox sent in the headers listed
+# under inject_headers: exgress removes the sandbox's value and writes its
+# own. A value containing a placeholder is resolved against the configured
+# providers at request time; an unresolvable placeholder denies the request
+# fail-closed.
+credentials:
+  # Placeholder prefix. A header value of "EXGRESS_VAULT_STRIPE_KEY" means
+  # "the secret named STRIPE_KEY from the providers below".
+  placeholder_prefix: EXGRESS_VAULT_
+
+  # Static provider: secrets come from environment variables, read once at
+  # startup. The key is the secret name; the value is the environment
+  # variable that holds it. Startup fails if a listed variable is unset.
+  static:
+    env:
+      STRIPE_SECRET_KEY: EXGRESS_STRIPE_SECRET_KEY
+
+  # AWS Secrets Manager provider: secrets are fetched lazily and cached.
+  # The key is the secret name; the value is the secret's ARN (or name).
+  # Requires the aws-sdk-go-v2 credential chain (env, shared config, or an
+  # attached IAM role). Leave unset if you do not use AWS SM.
+  # aws_secrets_manager:
+  #   region: us-east-1
+  #   secrets:
+  #     STRIPE_SECRET_KEY: arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/stripe-XXXXXX
+  #   cache_ttl_seconds: 300
+
+mappings:
+  # The canonical example: a refund the agent is not allowed to issue.
+  # Allowed requests are forwarded upstream with the Authorization header
+  # replaced by the resolved credential; the sandbox only ever held a
+  # placeholder.
+  - host: api.stripe.com
+    path_prefix: /v1/refunds
+    method: POST
+    tool: stripe.create_refund
+    arguments:
+      - name: amount
+        from_body: amount
+      - name: payment_intent
+        from_body: payment_intent
+    inject_headers:
+      Authorization: Bearer EXGRESS_VAULT_STRIPE_SECRET_KEY
+    rules:
+      - name: refund.per_call_limit.tier2
+        type: numeric_max
+        argument: amount
+        max: 5000
+        reason: "Refund exceeds the per-call limit for this agent."
+        corrective_action: "Retry with amount <= 5000.00, or route to tier-1 approval."
+
+  # Reads with a required argument: the agent must say who.
+  - host: api.internal-crm.example.com
+    path_prefix: /v2/customers/
+    method: GET
+    tool: crm.read_customer
+    arguments:
+      - name: customer_id
+        from_query: id
+    rules:
+      - name: customer.id_required
+        type: required
+        argument: customer_id

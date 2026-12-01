@@ -1,0 +1,262 @@
+# exgress Architecture
+
+[](#exgress-architecture)
+
+This document explains what this repository implements, what each package does, and how a request flows through the system. It is the fastest way to build a mental model of the codebase.
+
+**Status:** M1 and M2 complete (2026-11-30). Shipped: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, JSONL receipts, shadow mode, `exgress serve`. Not yet shipped: hash-chained Ed25519-signed receipts and `exgress verify` (M3), Docker/K8s MITM adapter and other vendors (inc 2). This document is the contract: any change that alters what is described here must update it in the same PR.
+
+Keep this document updated. Any change that alters what is described here — a new package, a moved responsibility, a changed flow — must update this file in the same PR.
+
+## What this repository implements
+
+[](#what-this-repository-implements)
+
+exgress is a standalone, open-source egress gateway for AI agent sandboxes. It attaches to the egress seam a sandbox platform already provides (increment 1: the Vercel Sandbox firewall's `forwardURL` forwarding) and turns it into a policy-enforced, credential-injecting, fully-audited egress path. The sandbox never holds a real secret; no request reaches an upstream API without a policy verdict; every decision — allow, deny, or shadow — lands in a replayable receipt.
+
+Three core design ideas:
+
+- **The data plane, not the decision.** exgress receives traffic, verifies vendor identity, maps requests to policy arguments, injects credentials, forwards upstream, and records receipts. The verdict itself comes from a policy evaluator over an open, versioned hook ([docs/hook-spec.md](hook-spec.md)): either exgress's built-in static rules, or an external evaluator — an [OPA](https://www.openpolicyagent.org/) server running your Rego ([template](templates/opa/)), or any service that implements the hook — selected by one configuration URL. No policy semantics beyond the deliberately basic built-in rules live in this repository.
+- **Fail-closed everywhere.** An unmapped host/path/method, an oversized body, an unverifiable OIDC token, an evaluator timeout, an unresolvable credential placeholder — each denies the request with a receipt explaining why, never silently passes traffic. The only fail-open behavior is an explicit per-environment toggle, and its use is recorded in the receipts it produces.
+- **Every decision leaves a receipt.** The receipt is the unit of evidence: request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, chain and attempt, latency. Receipts are append-only JSONL; M3 adds record-to-record hash chaining, Ed25519 batch signatures, and offline verification by the same binary that writes them.
+
+Vendor extensibility is architectural, not incidental: the vercel adapter is the first implementation of a boundary (identity verification + request normalization) that later adapters — E2B (SOCKS5), Daytona (`outboundProxyUrl`), Docker/K8s (generic MITM) — implement without touching the core pipeline. Increment-2 adapters are new packages under `internal/adapter/`, not changes to the core.
+
+Out of scope for this repository, permanently or by increment: stateful cross-action invariants, semantic entailment, HITL workflows, DLP, multi-tenant control plane. See the [PRD](egress-inc1-prd.md) §7 for the full list.
+
+## System overview
+
+[](#system-overview)
+
+```mermaid
+flowchart TB
+    SB["Sandbox (Vercel) — agent code, placeholder credentials only"]
+    VF["Vercel firewall — SNI match, TLS termination, forwardURL rule"]
+
+    subgraph EX["exgress gateway — single static binary"]
+        SRV["server — HTTP transport"]
+        ADP["vercel adapter — OIDC verify, header parsing"]
+        CORE["core — mapping, argument extraction, fail-closed guards"]
+        POL["policy — hook client + built-in rules"]
+        CRE["credentials — placeholder resolution"]
+        FWD["forwarder — upstream relay, keep-alive pool"]
+        RCP["receipts — JSONL sink"]
+    end
+
+    EV["policy evaluator — built-in rules OR an external hook (OPA, …)"]
+    UP["upstream API — Stripe, Salesforce, internal REST/GraphQL"]
+
+    SB -->|"HTTPS"| VF
+    VF -->|"original request + OIDC token"| SRV
+    SRV --> ADP
+    ADP --> CORE
+    CORE --> POL
+    POL -->|"hook request"| EV
+    EV -->|"verdict"| POL
+    POL -->|"allow"| CRE
+    CRE --> FWD
+    FWD --> UP
+    UP -->|"response"| FWD
+    FWD -->|"relay response"| SRV
+    POL -->|"deny 403 + corrective action"| SRV
+    SRV -->|"response or 403"| VF
+    VF -->|"response or 403"| SB
+    RCP -.->|"observes every decision"| SRV
+```
+
+## Packages
+
+[](#packages)
+
+| Package | Purpose |
+|---|---|
+| `cmd/exgress` | CLI entrypoint: `exgress serve`, `exgress verify` |
+| `internal/server` | HTTP transport; pipeline orchestration; response rendering |
+| `internal/adapter/vercel` | Vercel identity verification and request normalization |
+| `internal/core` | Mapping config, argument extraction, fail-closed guards, shared types |
+| `internal/policy` | Hook client (spec v0.1, native + OPA dialects) + built-in static-rules evaluator |
+| `internal/credentials` | `Provider` interface; static environment and AWS Secrets Manager providers; placeholder resolution |
+| `internal/forwarder` | Upstream request reconstruction, keep-alive connection pool, response relay |
+| `internal/receipts` | Append-only JSONL sink; M3 adds hash chain, Ed25519 batch signing, offline verification |
+| `templates/vercel` | Copy-paste `networkPolicy` JSON and integration snippets |
+| `templates/opa` | Rego policy implementing the hook verdict schema |
+| `docs/` | This document, the PRD, and `hook-spec.md` (the evaluator protocol) |
+
+### CLI — cmd/exgress
+
+[](#cli)
+
+- **`exgress serve`:** starts the gateway. Loads mapping config and credential providers, opens the receipts sink, and serves HTTP/1.1. The forward URL must be public HTTPS because the Vercel firewall forwards to it, and its exact value is load-bearing — the vendor OIDC token's `aud` claim is pinned to it.
+- **`exgress verify`:** offline command (M3). Reads a receipts file plus a public key, recomputes the hash chain, checks Ed25519 batch signatures, and reports gaps. Used in CI and by customers' auditors; no network access required.
+
+### Server — internal/server
+
+[](#server)
+
+- **Transport:** stdlib `net/http`, HTTP/1.1 (the Vercel firewall's `forwardURL` requirement), no web framework. The Vercel firewall forwards the original request **as-is**: it arrives with the original method, path, and Host — not at the `forwardURL`'s path, which pins only the OIDC `aud` claim (verified live against the real firewall, 2026-11-29; an earlier revision that registered the pipeline under the forwardURL's path 404'd real forwarded traffic before any verdict). The vendor pipeline is therefore registered as a catch-all (`/`, with `GET /healthz` exempt): vendor identity is carried by the per-request OIDC token, not the request path, the adapter fails closed on requests without it, and the mapping stage fails closed on unmapped hosts/paths — so no request is answered without a verdict and a receipt.
+- **Body handling:** requests are read up to `MAX_BODY_BYTES = 262144` (256KB). Beyond the cap the request is denied fail-closed rather than buffered.
+- **Pipeline order:** verify identity → normalize request → map → extract arguments → policy verdict → (allow) resolve credentials → forward upstream → receipt. Every deny exit writes its receipt before responding; shadow mode is a policy-stage behavior, not a separate path.
+- **Response relay:** upstream responses, including streaming-like large bodies, are relayed to the sandbox unchanged; exgress never rewrites response bodies.
+
+### Vercel adapter — internal/adapter/vercel
+
+[](#vercel-adapter)
+
+- **Identity verification (FR-2):** every request must carry `vercel-sandbox-oidc-token`. The adapter verifies the JWT signature against Vercel's JWKS (cached in memory with a short TTL), checks `exp`, enforces `aud == forward_url`, and enforces `team_id ∈ allowed_teams`. Any failure returns `401` and writes a receipt; there is no unauthenticated forwarding path anywhere in the gateway.
+- **Request normalization:** the forwarded request arrives as the original, plus `vercel-forwarded-host` (the SNI), `-scheme`, `-port`, and `-path` headers. The adapter produces the canonical request record the core maps: method, host, path, query, the client's headers, body digest.
+- **Mapping identity is the forwarded SNI (anti-fronting by construction):** requests are mapped — and forwarded upstream — by `vercel-forwarded-host`: the SNI the firewall matched against its allowlist. Live-verified against the real firewall (2026-11-29): the forwarded request's `Host` header is rewritten to the forwardURL's host, so the sandbox client's inner `Host` never crosses the seam. It therefore can never influence mapping or the upstream destination, which is what closes the domain-fronting gap the Vercel firewall documents for its own matching — a client may present an allowlisted SNI with a different inner `Host`, but at exgress the traffic still only ever maps and forwards to the SNI's hostname. The upstream `Host` header is set to the SNI, never taken from the request.
+- **Vendor isolation:** no other package imports Vercel types. The adapter's output is a vendor-neutral request record plus an identity context; everything downstream of it is shared with future adapters.
+
+### Core pipeline — internal/core
+
+[](#core-pipeline)
+
+- **Mapping config:** declarative YAML: `(host, path pattern, method)` → `tool_name` + argument extraction (JSON pointers into the JSON body and query) + optional `inject_headers`. Unmapped requests are denied fail-closed with a remediation hint naming the unmatched host/path.
+- **Argument extraction:** bodies are parsed once, arguments extracted per config, and only the extracted arguments leave the gateway (hook requests carry digests, not raw bodies — the privacy default). Oversized or malformed JSON denies fail-closed.
+- **Credential configuration:** `credentials.placeholder_prefix` (default `EXGRESS_VAULT_`) names the placeholder token; `credentials.static.env` maps secret names to environment variables; `credentials.aws_secrets_manager` maps secret names to ARNs. A mapping's `inject_headers` lists the upstream header values, which may embed one placeholder each.
+
+### Policy — internal/policy
+
+[](#policy)
+
+- **Hook client:** when `evaluator_url` is set, verdicts come from the external evaluator over hook spec v0.1 (HTTPS POST, bearer token `evaluator_token`, 250ms hard timeout, config-tunable). Timeout or transport error denies fail-closed; the receipt records that an evaluator outage, not a policy rule, produced the deny.
+- **Built-in rules:** standalone mode (no `evaluator_url`) evaluates static rules defined in the same mapping config: host/method/path matchers, header presence, per-call numeric caps on extracted arguments. Deterministic, unit-tested, and deliberately basic — the standalone wedge, not the moat.
+- **Verdict handling:** an allow carries `rule`, `policy_version`, and `snapshot_id` from the evaluator and passes them to the receipt; a deny additionally carries `reason` and `corrective_action`, which the server renders as the structured 403 body. Response schema is identical in both modes, so the sandbox-side agent experience does not depend on which evaluator is configured.
+
+### Credentials — internal/credentials
+
+[](#credentials)
+
+- **Placeholder resolution:** header values configured under `inject_headers` may contain one `EXGRESS_VAULT_<NAME>` placeholder (prefix configurable). Resolution happens only after an allow verdict; injection rewrites only the configured headers, and the sandbox's own value for those headers is removed whether or not a placeholder resolves. An unresolvable placeholder denies fail-closed with a remediation hint naming the placeholder.
+- **Providers:** static environment (read once at startup; startup fails if a listed variable is unset) and AWS Secrets Manager (lazy fetch, cached with a TTL). The `Provider` interface is the seam for BYO-vault implementations: new providers, not core changes.
+- **Secret hygiene:** secrets live in memory only, are never logged, never enter receipts, never appear in hook requests, and the resolved byte slices are zeroed after each request. There is no code path that writes a resolved secret to disk.
+
+### Forwarder — internal/forwarder
+
+[](#forwarder)
+
+- **Upstream reconstruction:** the upstream URL is rebuilt from the forwarded SNI, scheme, port, and path — never from the request's `Host` header. The upstream `Host` header is the SNI; `vercel-*` forwarding headers are stripped; hop-by-hop headers are not forwarded.
+- **Connection pool:** one `http.Transport` per gateway with keep-alive and idle-connection reuse, so the upstream leg does not pay a TLS handshake per request.
+- **Response relay:** status, headers, and body are copied to the sandbox response unchanged. An upstream connection failure or timeout returns `502 upstream_unavailable` and a receipt; it never becomes an allow-shaped response.
+
+### Receipts — internal/receipts
+
+[](#receipts)
+
+- **Schema:** request digest (SHA-256 over method/path/query/body), extracted arguments, verdict, fired rule, `policy_version` + `snapshot_id`, identity (vendor, team, project, sandbox), chain id and attempt, decision latency, receipt id, and — for forwarded requests — the upstream status code. No raw bodies, no secrets — by construction, not by redaction.
+- **Chain:** append-only JSONL; M3 adds a per-record SHA-256 of the previous record's canonical bytes, Ed25519 batch signatures every N records and at shutdown, and the `exgress verify` command.
+
+### Templates — templates/vercel
+
+[](#templates)
+
+- Copy-paste `networkPolicy` JSON for the Vercel firewall: a restrictive allowlist (no catch-all `*` — domain-less traffic passes unforwarded under a catch-all, an inherited Vercel caveat), one `forwardURL` rule per domain under policy, and the forward URL the OIDC `aud` pins to. The README snippet a developer pastes is the entire sandbox-side integration.
+
+## Data stores
+
+[](#data-stores)
+
+| Store | Owner package | What lives there |
+|---|---|---|
+| Mapping/policy config (YAML file) | `internal/core`, `internal/policy` | Host/path/method → tool mappings, argument pointers, built-in rules, injected-header templates |
+| Receipts JSONL (append-only file, rotated) | `internal/receipts` | Every decision record (M3: + batch Ed25519 signatures) |
+| JWKS cache (in-memory, TTL) | `internal/adapter/vercel` | Vercel OIDC signing keys |
+| Credentials (in-memory only) | `internal/credentials` | Resolved secrets, zero-disk by construction |
+| Upstream connection pool (in-memory) | `internal/forwarder` | Keep-alive conns to upstream APIs |
+
+## Deployment modes
+
+[](#deployment-modes)
+
+exgress runs as a long-running server; it is not a function. The vendor seam requires only a public, HTTP/1.1-capable HTTPS endpoint with a stable URL — which a single static Go binary provides on any host — so the server shape is a design choice, not a limitation.
+
+- **Remote, always:** the gateway never runs inside the sandbox microVM. Everything inside the VM is untrusted — an agent with root can read environment variables, kill daemons, and rewrite configuration — so the decision point must sit outside the trust boundary. The Vercel firewall (host layer) forwards matched traffic one hop further out to exgress; identity crosses that hop cryptographically (per-request OIDC verification), not by network locality.
+- **Supported targets:** any host running the static binary — a container on Railway (reference SaaS deploy, PRD §11.1), the same container inside a customer VPC (BYOC), a Docker host, a Kubernetes pod, or a single VM. No orchestrator is required. M1 ships a Dockerfile and docker-compose.yml in the repo root so deploy-as-server is a one-command path; M4 ships goreleaser artifacts (linux/amd64, linux/arm64) and `go install github.com/exgress/exgress/cmd/exgress@latest` support. The Open Policy Agent distribution model is the reference: one Go binary, self-hosted everywhere, commercial control plane behind it.
+- **Stable URL is load-bearing:** the vendor OIDC token's `aud` claim pins to the deployment's public URL. A deployment picks its address once; moving a gateway means updating the sandbox `networkPolicy` and the `aud` it implies.
+- **Function runtimes — explicitly deferred:** serverless functions break three load-bearing behaviors: (1) receipts are append-only, hash-chained JSONL on a persistent filesystem, which function runtimes do not provide; (2) cold starts re-fetch the Vercel JWKS and rebuild upstream keep-alive pools, defeating the p99 latency targets that depend on warm state; and (3) per-invocation timeouts and instances are a poor fit for long or large upstream responses. A function mode (receipts to object storage, signing keys to a KMS) is a possible later deployment mode to bolt on — it is not the product's shape.
+
+## Core flows
+
+[](#core-flows)
+
+### Forwarded request, allow path
+
+[](#forwarded-request-allow-path)
+
+```mermaid
+sequenceDiagram
+    participant SB as Sandbox (Vercel)
+    participant VF as Vercel firewall
+    participant EX as exgress
+    participant EV as Policy evaluator
+    participant UP as Upstream API
+
+    SB->>VF: HTTPS request, placeholder credential
+    VF->>EX: forwarded request — original method/path/Body, vercel-forwarded-* headers, OIDC token
+    EX->>EX: verify OIDC — JWKS, exp, aud, team allowlist
+    EX->>EX: map by forwarded SNI, extract arguments — 256KB cap
+    EX->>EV: hook request — identity, request digest, arguments
+    EV-->>EX: allow — rule, policy_version, snapshot_id
+    EX->>EX: resolve EXGRESS_VAULT_* placeholder
+    EX->>UP: forward upstream — credential injected, Host = SNI, keep-alive pool
+    UP-->>EX: response
+    EX->>EX: write receipt — with upstream status
+    EX->>VF: relay response unchanged
+    VF-->>SB: response reaches agent code
+```
+
+### Denial and corrective retry
+
+[](#denial-and-corrective-retry)
+
+```mermaid
+sequenceDiagram
+    participant SB as Sandbox (Vercel)
+    participant VF as Vercel firewall
+    participant EX as exgress
+    participant EV as Policy evaluator
+
+    SB->>VF: POST api.stripe.com/v1/refunds — amount 12000, placeholder key
+    VF->>EX: forwarded request + OIDC token
+    EX->>EV: hook request — identity, mapped arguments
+    EV-->>EX: deny — rule, reason, corrective_action
+    EX-->>VF: 403 policy_violation + corrective_action + receipt id
+    VF-->>SB: 403 reaches the agent
+    Note over SB: agent reads the corrective action and retries in bounds
+    SB->>VF: retry — amount 4500
+    VF->>EX: forwarded retry + OIDC token
+    EX->>EV: hook request
+    EV-->>EX: allow
+    Note over EX: credential injected, forwarded upstream, response relayed, receipt written
+```
+
+The denial body is designed for the agent's retry loop, not for a human: `code`, `rule`, `reason`, `corrective_action`, `policy_version`, `receipt`. Work continues inside the bounds; the two receipts (deny + allow) reconstruct the whole exchange.
+
+### Shadow mode
+
+[](#shadow-mode)
+
+- **Behavior:** the policy stage evaluates normally — external evaluator or built-in rules — but the verdict is recorded, not enforced. Every request is forwarded with credentials injected as if allowed; the receipt carries the *would-have* verdict and rule.
+- **Behavior when upstream fails:** an upstream failure in shadow mode returns `502 upstream_unavailable`, exactly as in enforce mode.
+- **Purpose:** the monitor-mode diagnostic. A team deploys exgress in shadow mode, runs real agent traffic, and reads exactly which calls the policy would have blocked and why — before enforcement can block anything.
+- **No silent upgrade:** switching shadow → enforce is a config change with a startup log line; the receipts file records the mode per decision, so the shadow period is itself auditable evidence.
+
+- **Startup:** load and validate the mapping config (unknown keys are hard errors — fail-closed applies to configuration too); build credential providers (the static provider reads its environment variables now and fails startup if one is unset); open the receipts sink (a receipts failure is a startup failure, not a warning); fetch and cache the Vercel JWKS lazily on first use, with refresh on unknown `kid` and every five minutes; serve. No traffic is accepted without a verified identity and a receipts sink.
+
+## Decision-path latency budget
+
+[](#decision-path-latency-budget)
+
+The end-to-end path adds a Vercel-leg hop this repository does not control, so legs are reported separately (R-series bench, M4); no new public latency claim is made before then. The decision path itself — OIDC verify + map + hook round-trip + evaluator — targets p50 < 8ms, p99 < 25ms with gateway and evaluator in the same region.
+
+| Leg | Budget note |
+|---|---|
+| OIDC verify | JWKS-cached; no network in steady state |
+| Map + extract | in-memory config lookup, single body parse |
+| Hook round-trip | same-region HTTPS, keep-alive; ~1–3ms |
+| Evaluator (external) | transport dominates |
+| Credential resolution | cached providers; AWS SM cold fetch amortized |
+| Upstream forward | keep-alive pool; excludes upstream's own time |
+| Receipt write | append; signing batched (M3), off the hot path |
+
+Further reading: [egress-inc1-prd.md](egress-inc1-prd.md) for requirements and milestones; [hook-spec.md](hook-spec.md) for the evaluator protocol this document references.

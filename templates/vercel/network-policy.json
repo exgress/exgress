@@ -1,0 +1,10 @@
+{
+  "//": "Vercel Sandbox networkPolicy for exgress. Replace https://gateway.example.com with your gateway's public URL — it must match forward_url in exgress.yaml, because the OIDC token's aud claim pins to it. Copy this block into your sandbox-creation config (SDK Sandbox.create or the sandbox CLI).",
+  "networkPolicy": {
+    "allow": {
+      "api.stripe.com": [
+        { "forwardURL": "https://gateway.example.com/v1/vendors/vercel/forward" }
+      ]
+    }
+  }
+}
