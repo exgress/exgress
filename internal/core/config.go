@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 
@@ -106,6 +107,14 @@ func (c Config) Validate() error {
 			return fmt.Errorf("mapping %d: duplicate tool %q", i, m.Tool)
 		}
 		seenTool[m.Tool] = true
+		switch m.UpstreamScheme {
+		case "", "https", "http":
+		default:
+			return fmt.Errorf("mapping %d: upstream_scheme must be \"https\" or \"http\", got %q", i, m.UpstreamScheme)
+		}
+		if m.UpstreamPort != "" && !isPort(m.UpstreamPort) {
+			return fmt.Errorf("mapping %d: upstream_port must be 1-65535, got %q", i, m.UpstreamPort)
+		}
 		for j, r := range m.Rules {
 			if r.Name == "" || r.Argument == "" {
 				return fmt.Errorf("mapping %d rule %d: name and argument are required", i, j)
@@ -188,6 +197,7 @@ func (c Config) validateCredentials() error {
 
 	known := c.knownSecretNames()
 	prefix := c.PlaceholderPrefix()
+	seen := map[string]bool{}
 	for i, m := range c.Mappings {
 		for name, value := range m.InjectHeaders {
 			if name == "" {
@@ -208,6 +218,13 @@ func (c Config) validateCredentials() error {
 			if secretName, _, _, ok := Placeholder(value, prefix); ok && !known[secretName] {
 				return fmt.Errorf("mapping %d: inject_headers[%s] references secret %q, which no credential provider maps", i, name, secretName)
 			}
+			// Two configured names that canonicalise to the same header
+			// would make which value wins depend on map iteration order,
+			// and would leave one resolved secret un-zeroed.
+			if seen[http.CanonicalHeaderKey(name)] {
+				return fmt.Errorf("mapping %d: inject_headers lists %q more than once (names are case-insensitive)", i, name)
+			}
+			seen[http.CanonicalHeaderKey(name)] = true
 		}
 	}
 	return nil
@@ -251,6 +268,20 @@ func Placeholder(value, prefix string) (name string, start, end int, ok bool) {
 		return "", 0, 0, false
 	}
 	return value[start:end], i, end, true
+}
+
+func isPort(p string) bool {
+	if len(p) == 0 || len(p) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+		n = n*10 + int(p[i]-'0')
+	}
+	return n >= 1 && n <= 65535
 }
 
 func isNameByte(c byte) bool {

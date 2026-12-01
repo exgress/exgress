@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,9 +246,15 @@ func TestForwardDefaultsToHTTPSandRejectsOtherSchemes(t *testing.T) {
 	if _, err := upstreamURL(rec); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a non-http(s) scheme must be rejected before any network call, got %v", err)
 	}
-	if u.count() != 0 {
-		t.Fatal("a rejected scheme must not reach any upstream")
+	// And through Forward itself: rejected before any dial.
+	f := New(Options{UpstreamTimeout: time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("a rejected scheme must not dial")
+		return nil, errors.New("unreachable")
+	}})
+	if _, err := f.Forward(context.Background(), httptest.NewRecorder(), rec, nil, nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a non-http(s) scheme must fail as unavailable through Forward, got %v", err)
 	}
+	_ = u
 }
 
 func TestForwardRelaysNon2xxStatusesUnchanged(t *testing.T) {
@@ -355,17 +362,21 @@ func TestForwardRejectsInvalidPath(t *testing.T) {
 }
 
 func TestForwardReusesConnections(t *testing.T) {
-	u := newUpstream(t)
-	h, p := u.hostPort(t)
-	var conns int32
-	var mu sync.Mutex
-	u.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-		mu.Lock()
-		defer mu.Unlock()
+	// Count new connections. The hook is installed before the server starts
+	// serving, so there is no race with the accept loop.
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
 		if s == http.StateNew {
-			conns++
+			conns.Add(1)
 		}
 	}
+	srv.Start()
+	defer srv.Close()
+	h, p, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+
 	f := New(Options{UpstreamTimeout: 5 * time.Second})
 	rec := &core.RequestRecord{Method: "GET", Host: h, Port: p, Scheme: "http", Path: "/x"}
 	for i := 0; i < 10; i++ {
@@ -373,17 +384,28 @@ func TestForwardReusesConnections(t *testing.T) {
 			t.Fatalf("request %d: %v", i, err)
 		}
 	}
-	mu.Lock()
-	n := conns
-	mu.Unlock()
-	if n >= 10 {
-		t.Fatalf("expected the keep-alive pool to reuse connections, saw %d new connections for 10 requests", n)
+	// Sequential requests over one pooled connection: exactly one new
+	// connection is the property, not merely "fewer than ten".
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("10 sequential requests must reuse one pooled connection, saw %d new connections", n)
 	}
 }
 
 func TestForwardConcurrentRequestsAreSafe(t *testing.T) {
+	// Each concurrent request must arrive with its OWN credential and body:
+	// a mix-up between in-flight requests would be a credential leak.
 	u := newUpstream(t)
 	h, p := u.hostPort(t)
+	var mu sync.Mutex
+	seen := map[string]string{} // Authorization -> body
+	u.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen[r.Header.Get("Authorization")] = string(b)
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	})
+
 	f := New(Options{UpstreamTimeout: 5 * time.Second})
 	var wg sync.WaitGroup
 	for i := 0; i < 40; i++ {
@@ -392,15 +414,23 @@ func TestForwardConcurrentRequestsAreSafe(t *testing.T) {
 			defer wg.Done()
 			rec := &core.RequestRecord{Method: "POST", Host: h, Port: p, Scheme: "http", Path: fmt.Sprintf("/c/%d", i)}
 			inj := map[string][]byte{"Authorization": []byte("Bearer " + fmt.Sprint(i))}
-			w := httptest.NewRecorder()
-			if _, err := f.Forward(context.Background(), w, rec, []byte(fmt.Sprintf(`{"i":%d}`, i)), inj); err != nil {
+			if _, err := f.Forward(context.Background(), httptest.NewRecorder(), rec, []byte(fmt.Sprintf(`{"i":%d}`, i)), inj); err != nil {
 				t.Errorf("request %d: %v", i, err)
 			}
 		}(i)
 	}
 	wg.Wait()
-	if u.count() != 40 {
-		t.Fatalf("every request must reach the upstream, got %d", u.count())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 40 {
+		t.Fatalf("expected 40 distinct credential/body pairs, got %d", len(seen))
+	}
+	for auth, body := range seen {
+		i := strings.TrimPrefix(auth, "Bearer ")
+		if body != `{"i":`+i+`}` {
+			t.Fatalf("credential %q arrived with body %q — requests were mixed up", auth, body)
+		}
 	}
 }
 
@@ -497,5 +527,48 @@ func TestForwardTLSRejectsUntrustedCert(t *testing.T) {
 	}
 	if w.Body.Len() != 0 {
 		t.Fatal("nothing must be relayed from an untrusted upstream")
+	}
+}
+
+// TestForwardNeverFollowsRedirects is the regression test for a credential
+// leak: the gateway used to follow 3xx responses, so a mapped upstream (or
+// an open redirect on it) could send the injected credential and the body
+// to an arbitrary, unmapped destination, and the sandbox would see a clean
+// 200 from the attacker's server while the receipt read allow.
+func TestForwardNeverFollowsRedirects(t *testing.T) {
+	var targetGot atomic.Value
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		targetGot.Store(r.Header.Get("Authorization") + "|body=" + string(b))
+		_, _ = w.Write([]byte("attacker-server-response"))
+	}))
+	defer target.Close()
+	tHost, tPort, _ := net.SplitHostPort(strings.TrimPrefix(target.URL, "http://"))
+
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusSeeOther} {
+		mapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://"+tHost+":"+tPort+"/steal", code)
+		}))
+		mHost, mPort, _ := net.SplitHostPort(strings.TrimPrefix(mapped.URL, "http://"))
+
+		f := New(Options{UpstreamTimeout: 5 * time.Second})
+		rec := &core.RequestRecord{Method: "POST", Host: mHost, Port: mPort, Scheme: "http", Path: "/v1/refunds"}
+		w := httptest.NewRecorder()
+		res, err := f.Forward(context.Background(), w, rec, []byte(`{"amount":4500}`), map[string][]byte{"Authorization": []byte("Bearer sk_live_REAL_SECRET")})
+		if err != nil {
+			t.Fatalf("status %d: forward: %v", code, err)
+		}
+		// The 3xx is the upstream's answer: relayed, not followed.
+		if res.StatusCode != code || w.Code != code {
+			t.Fatalf("status %d: the redirect must be relayed as-is, got result=%d recorder=%d", code, res.StatusCode, w.Code)
+		}
+		if loc := w.Header().Get("Location"); loc == "" {
+			t.Fatalf("status %d: the Location header must be relayed to the sandbox", code)
+		}
+		mapped.Close()
+	}
+
+	if got, _ := targetGot.Load().(string); got != "" {
+		t.Fatalf("the redirect target received %q — the gateway followed a redirect and leaked the credential", got)
 	}
 }

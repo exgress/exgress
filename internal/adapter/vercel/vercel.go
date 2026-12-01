@@ -25,6 +25,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +108,18 @@ func (a *Adapter) VerifyAndNormalize(r *http.Request, body []byte) (core.Identit
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path, query = path[:i], path[i+1:]
 	}
+	// Mapping matches on the raw path, and the forwarder relays it
+	// byte-for-byte — so a path that *reads* as the mapped one but
+	// *normalises* to another endpoint must never get that far.
+	// "/v1/refunds/../v1/charges" and "/v1/refunds/%2e%2e/v1/charges" both
+	// match a refunds mapping, yet most edges (nginx, Go's ServeMux, CDNs)
+	// collapse the dot-segments and serve /v1/charges under the refunds
+	// policy and credential. Deny any path with a "." or ".." segment, raw
+	// or percent-encoded, before it can be mapped.
+	if hasDotSegment(path) {
+		return core.Identity{}, core.RequestRecord{}, core.NewDeny(core.CodeUnmapped,
+			`path contains a "." or ".." segment, which could normalise to an unmapped endpoint; failing closed`)
+	}
 
 	// Body cap: fail-closed, never buffered past the limit (the server
 	// enforces the read; this is the authoritative check on what was read).
@@ -137,6 +150,27 @@ func (a *Adapter) VerifyAndNormalize(r *http.Request, body []byte) (core.Identit
 		Claims:  claims,
 	}
 	return ident, rec, core.Decision{Verdict: core.Allow, Code: core.CodeOK}
+}
+
+// hasDotSegment reports whether a raw path contains a "." or ".." segment.
+// It decodes each percent-encoded unreserved character first, so "%2e",
+// "%2E", and mixed forms such as ".%2e" are caught too. A decoded segment is
+// then compared exactly, so only whole segments count: "/v1/a.b" and
+// "/v1/..hidden" are fine, "/v1/../charges" and "/v1/./x" are not.
+func hasDotSegment(rawPath string) bool {
+	for _, seg := range strings.Split(rawPath, "/") {
+		if isDotSegment(seg) {
+			return true
+		}
+		if dec, err := url.PathUnescape(seg); err == nil && isDotSegment(dec) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDotSegment(seg string) bool {
+	return seg == "." || seg == ".."
 }
 
 // clientHeaders copies the sandbox client's request headers, dropping the

@@ -44,6 +44,7 @@ mappings:
         from_body: amount
     inject_headers:
       Authorization: Bearer EXGRESS_VAULT_STRIPE_KEY
+    upstream_scheme: http
     rules:
       - name: refund.per_call_limit.tier2
         type: numeric_max
@@ -190,10 +191,11 @@ func (h *harness) post(t *testing.T, tok, body string, headers map[string]string
 	req.Header.Set(vercel.HdrOIDCToken, tok)
 	req.Header.Set(vercel.HdrForwardedHost, "api.stripe.com")
 	req.Header.Set(vercel.HdrForwardedPath, "/v1/refunds")
-	// The local recorder speaks plain HTTP, so the forwarded scheme is http
-	// (the firewall reports the original request's scheme; https upstreams
-	// send https and the forwarder dials TLS — covered in the forwarder
-	// package's own tests).
+	// The test mapping pins upstream_scheme: http, so the forwarded scheme
+	// and port the firewall would report are http/80 — the pin check in the
+	// pipeline requires them to agree. https upstreams (the default) are
+	// covered in the forwarder package's TLS tests and in
+	// TestUpstreamSchemeAndPortArePinnedToTheMapping below.
 	req.Header.Set(vercel.HdrForwardedScheme, "http")
 	req.Header.Set(vercel.HdrForwardedPort, "80")
 	for k, v := range headers {
@@ -546,5 +548,59 @@ func TestForwardNeverLeaksTheSandboxCredential(t *testing.T) {
 		if bytes.Contains(b, []byte("sk_live_real")) || bytes.Contains(b, []byte("sk_test_placeholder")) {
 			t.Fatalf("a credential appeared in a receipt: %s", b)
 		}
+	}
+}
+
+// TestUpstreamSchemeAndPortArePinnedToTheMapping pins the third blocker
+// from review: scheme and port come from the mapping, never from the
+// forwarded headers. A mapping that does not opt in is https; a sandbox
+// cannot downgrade it to cleartext or move it to another port.
+func TestUpstreamSchemeAndPortArePinnedToTheMapping(t *testing.T) {
+	// A mapping with no upstream_scheme is https/443.
+	h := newHarness(t, func(c *core.Config) {
+		c.Mappings[0].UpstreamScheme = ""
+		c.Mappings[0].UpstreamPort = ""
+	}, "sk_live_real")
+	tok := h.token("team_allowed")
+
+	send := func(scheme, port string) (*http.Response, map[string]any) {
+		req, err := http.NewRequest(http.MethodPost, h.ts.URL+"/v1/refunds", strings.NewReader(`{"amount":4500}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(vercel.HdrOIDCToken, tok)
+		req.Header.Set(vercel.HdrForwardedHost, "api.stripe.com")
+		req.Header.Set(vercel.HdrForwardedPath, "/v1/refunds")
+		req.Header.Set(vercel.HdrForwardedScheme, scheme)
+		req.Header.Set(vercel.HdrForwardedPort, port)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp, decode(t, resp)
+	}
+
+	// A cleartext downgrade is denied even though policy would allow.
+	resp, body := send("http", "80")
+	if resp.StatusCode != http.StatusForbidden || body["code"] != "upstream_mismatch" {
+		t.Fatalf("an http downgrade of an https mapping must be denied as upstream_mismatch, got %d %+v", resp.StatusCode, body)
+	}
+	// A different port on the right scheme is denied too.
+	resp, body = send("https", "8443")
+	if resp.StatusCode != http.StatusForbidden || body["code"] != "upstream_mismatch" {
+		t.Fatalf("a non-pinned port must be denied as upstream_mismatch, got %d %+v", resp.StatusCode, body)
+	}
+	if hits, _, _ := h.up.snapshot(); hits != 0 {
+		t.Fatal("a mismatched scheme/port request must never reach any upstream")
+	}
+
+	// The pinned values pass the check. (The forward then dials
+	// api.stripe.com:443 over TLS, which in a test environment is an
+	// unreachable upstream — a 502, not a 403: the pin check passed and the
+	// request was allowed through to the forwarder.)
+	resp, body = send("https", "443")
+	if resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("the pinned scheme/port must pass the pin check, got %+v", body)
 	}
 }

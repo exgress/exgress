@@ -9,11 +9,13 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/exgress/exgress/internal/adapter/vercel"
@@ -99,6 +101,16 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.deny(w, start, ident, &rec, core.Mapping{},
 			core.NewDeny(core.CodeUnmapped, unmappedMsg(rec.Host, rec.Method, rec.Path)), nil)
+		return
+	}
+
+	// 2b. The mapping pins the upstream's scheme and port. A forwarded
+	// scheme or port that disagrees is denied: the sandbox must not be able
+	// to downgrade an upstream to cleartext (exposing the credential) or
+	// move it to another port on the same host. The record is rewritten to
+	// the mapping's values, so the forwarder never trusts the headers.
+	if d := pinUpstream(&rec, mapping); !d.Allowed() {
+		s.deny(w, start, ident, &rec, mapping, d, nil)
 		return
 	}
 
@@ -212,6 +224,41 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, start time.Time
 	// 8. Success: the upstream's answer is on its way to the sandbox. The
 	// receipt records the policy verdict and the upstream status together.
 	s.writeReceipt(id, start, decisionLatency, ident, rec, mapping.Tool, d, shadow, args, res.StatusCode)
+}
+
+// pinUpstream rewrites the record's scheme and port to the mapping's
+// pinned values, denying when the forwarded headers disagree. A mapping
+// defaults to https and the scheme's default port.
+func pinUpstream(rec *core.RequestRecord, mapping core.Mapping) core.Decision {
+	wantScheme := mapping.UpstreamScheme
+	if wantScheme == "" {
+		wantScheme = "https"
+	}
+	wantPort := mapping.UpstreamPort
+	if wantPort == "" {
+		wantPort = map[string]string{"https": "443", "http": "80"}[wantScheme]
+	}
+
+	forwardedScheme := rec.Scheme
+	if forwardedScheme == "" {
+		forwardedScheme = "https"
+	}
+	forwardedPort := rec.Port
+	if forwardedPort == "" {
+		forwardedPort = map[string]string{"https": "443", "http": "80"}[forwardedScheme]
+	}
+
+	if !strings.EqualFold(forwardedScheme, wantScheme) {
+		return core.NewDeny(core.CodeUpstreamMismatch,
+			fmt.Sprintf("forwarded scheme %q does not match the mapped upstream scheme %q; failing closed", forwardedScheme, wantScheme))
+	}
+	if forwardedPort != wantPort {
+		return core.NewDeny(core.CodeUpstreamMismatch,
+			fmt.Sprintf("forwarded port %q does not match the mapped upstream port %q; failing closed", forwardedPort, wantPort))
+	}
+	rec.Scheme = wantScheme
+	rec.Port = wantPort
+	return core.Decision{Verdict: core.Allow, Code: core.CodeOK}
 }
 
 func releaseAll(injected map[string][]byte) {

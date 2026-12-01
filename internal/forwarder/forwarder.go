@@ -75,7 +75,17 @@ func New(opts Options) *Forwarder {
 		ExpectContinueTimeout: time.Second,
 		TLSClientConfig:       opts.TLSClientConfig,
 	}
-	return &Forwarder{client: &http.Client{Transport: tr, Timeout: timeout}}
+	return &Forwarder{client: &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		// Never follow redirects. A 3xx from the upstream is relayed to the
+		// sandbox as-is. Following one would let any upstream (or an open
+		// redirect on a mapped host) send the gateway's injected credential
+		// and the request body to an arbitrary, unmapped destination.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}
 }
 
 func positiveDurationOr(v, def time.Duration) time.Duration {

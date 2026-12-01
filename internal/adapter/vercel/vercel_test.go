@@ -174,3 +174,51 @@ func TestMappingIdentityIsTheSNI(t *testing.T) {
 		t.Fatalf("the Host header as received must be recorded as original_host, got %q", rec.OriginalHost)
 	}
 }
+
+// TestDotSegmentPathsAreDenied pins the second blocker from review: a path
+// that matches a mapping when raw but normalises to another endpoint must
+// be denied at the vendor boundary, before mapping can see it.
+func TestDotSegmentPathsAreDenied(t *testing.T) {
+	f := testutil.NewOIDC(aud)
+	defer f.JWKSSrv.Close()
+	a := New(fixtureCfg(f.JWKSURL()))
+	tok := f.Mint("team_allowed", "p", "s", "a", time.Now().Add(5*time.Minute))
+
+	denied := []string{
+		"/v1/refunds/../v1/charges",
+		"/v1/refunds/./x",
+		"/v1/refunds/%2e%2e/v1/charges",
+		"/v1/refunds/%2E%2E/v1/charges",
+		"/v1/refunds/.%2e/v1/charges",
+		"/v1/refunds/%2e./v1/charges",
+		"/v1/refunds/a/../../v1/charges",
+		"/../v1/charges",
+	}
+	for _, p := range denied {
+		r := forwardedRequest(t, tok, "api.stripe.com", p, nil)
+		_, _, d := a.VerifyAndNormalize(r, nil)
+		if d.Allowed() || d.Code != core.CodeUnmapped {
+			t.Errorf("path %q must be denied as unmapped, got %+v", p, d)
+		}
+	}
+
+	allowed := []string{
+		"/v1/refunds",
+		"/v1/refunds/re_123",
+		"/v1/refunds/a.b",
+		"/v1/refunds/..hidden",
+		"/v1/refunds/x..y",
+		"/v1/refunds/file.txt",
+	}
+	for _, p := range allowed {
+		r := forwardedRequest(t, tok, "api.stripe.com", p, nil)
+		_, rec, d := a.VerifyAndNormalize(r, nil)
+		if !d.Allowed() {
+			t.Errorf("path %q is ordinary and must pass the vendor boundary, got %+v", p, d)
+			continue
+		}
+		if rec.Path != p {
+			t.Errorf("path %q must be preserved byte-for-byte, got %q", p, rec.Path)
+		}
+	}
+}

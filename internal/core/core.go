@@ -84,6 +84,7 @@ const (
 	CodeEvaluatorUnavailable  = "evaluator_unavailable"  // hook timeout/error: fail-closed
 	CodeCredentialUnavailable = "credential_unavailable" // a credential placeholder could not be resolved after an allow: fail-closed
 	CodeUpstreamUnavailable   = "upstream_unavailable"   // allowed and injected, but the upstream could not be reached: 502, never an allow-shaped response
+	CodeUpstreamMismatch      = "upstream_mismatch"      // the forwarded scheme/port disagrees with the mapping's pinned upstream
 	CodeInternal              = "internal"               // unexpected; still fail-closed
 )
 
@@ -128,7 +129,17 @@ type Mapping struct {
 	// Values may embed one credential placeholder. The sandbox's value for a
 	// listed header is removed even when the configured value is static.
 	InjectHeaders map[string]string `yaml:"inject_headers" json:"inject_headers,omitempty"`
-	Rules         []Rule            `yaml:"rules"       json:"rules,omitempty"`
+	// UpstreamScheme is the scheme the forwarder uses for this mapping's
+	// upstream: "https" (the default) or "http". A mapping, not the
+	// forwarded request, decides — a forwarded scheme header is only
+	// accepted when it agrees, so the sandbox can never downgrade an
+	// upstream to cleartext and expose the credential.
+	UpstreamScheme string `yaml:"upstream_scheme" json:"upstream_scheme,omitempty"`
+	// UpstreamPort optionally pins the upstream port. Unset means the
+	// scheme's default; set, a forwarded port is accepted only when it is
+	// this one.
+	UpstreamPort string `yaml:"upstream_port" json:"upstream_port,omitempty"`
+	Rules        []Rule `yaml:"rules"       json:"rules,omitempty"`
 }
 
 // Credentials configures how credential placeholders are resolved. The
