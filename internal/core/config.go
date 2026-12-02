@@ -157,13 +157,29 @@ func (c Config) Validate() error {
 	return c.validateCredentials()
 }
 
-// PlaceholderPrefix returns the configured credential placeholder prefix,
-// or the default when none is set.
-func (c Config) PlaceholderPrefix() string {
-	if c.Credentials != nil && c.Credentials.PlaceholderPrefix != "" {
-		return c.Credentials.PlaceholderPrefix
+// PlaceholderSyntax is the pair of delimiters that mark a credential
+// placeholder in an injected header value: a value contains Open + Name +
+// Close, for example "Bearer ${exgress.secrets.STRIPE_KEY}".
+type PlaceholderSyntax struct {
+	Open  string
+	Close string
+}
+
+// DefaultPlaceholderSyntax is ${exgress.secrets.NAME}.
+var DefaultPlaceholderSyntax = PlaceholderSyntax{
+	Open:  "${exgress.secrets.",
+	Close: "}",
+}
+
+// PlaceholderSyntax returns the configured delimiters, or the defaults. The
+// custom pair is used only when both halves are set; validation enforces
+// both-or-neither, so a half-configured pair can never silently mix with
+// half of the default syntax.
+func (c Config) PlaceholderSyntax() PlaceholderSyntax {
+	if c.Credentials != nil && c.Credentials.PlaceholderOpen != "" && c.Credentials.PlaceholderClose != "" {
+		return PlaceholderSyntax{Open: c.Credentials.PlaceholderOpen, Close: c.Credentials.PlaceholderClose}
 	}
-	return DefaultPlaceholderPrefix
+	return DefaultPlaceholderSyntax
 }
 
 // validateCredentials checks the credential block and every injected header
@@ -173,9 +189,16 @@ func (c Config) PlaceholderPrefix() string {
 func (c Config) validateCredentials() error {
 	if c.Credentials != nil {
 		cred := c.Credentials
-		if cred.PlaceholderPrefix != "" {
-			if len(cred.PlaceholderPrefix) < 3 || strings.ContainsAny(cred.PlaceholderPrefix, " \t\r\n\"'") {
-				return fmt.Errorf("credentials.placeholder_prefix must be at least 3 characters and contain no whitespace or quotes")
+		if (cred.PlaceholderOpen != "") != (cred.PlaceholderClose != "") {
+			return fmt.Errorf("credentials: placeholder_open and placeholder_close must be set together")
+		}
+		if cred.PlaceholderOpen != "" {
+			syn := c.PlaceholderSyntax()
+			if strings.ContainsAny(syn.Open+syn.Close, " \t\r\n\"'") {
+				return fmt.Errorf("credentials: placeholder delimiters must contain no whitespace or quotes")
+			}
+			if strings.Contains(syn.Open, syn.Close) || strings.Contains(syn.Close, syn.Open) {
+				return fmt.Errorf("credentials: placeholder_open and placeholder_close must not contain each other")
 			}
 		}
 		if cred.AWSSecretsManager != nil {
@@ -196,14 +219,14 @@ func (c Config) validateCredentials() error {
 	}
 
 	known := c.knownSecretNames()
-	prefix := c.PlaceholderPrefix()
+	syn := c.PlaceholderSyntax()
 	seen := map[string]bool{}
 	for i, m := range c.Mappings {
 		for name, value := range m.InjectHeaders {
 			if name == "" {
 				return fmt.Errorf("mapping %d: inject_headers key must be a header name", i)
 			}
-			if strings.ContainsAny(name, " \t\r\n:") {
+			if !isValidHeaderName(name) {
 				return fmt.Errorf("mapping %d: inject_headers key %q is not a valid header name", i, name)
 			}
 			if value == "" {
@@ -212,11 +235,29 @@ func (c Config) validateCredentials() error {
 			if strings.ContainsAny(value, "\r\n") {
 				return fmt.Errorf("mapping %d: inject_headers[%s] must not contain line breaks", i, name)
 			}
-			if n := strings.Count(value, prefix); n > 1 {
+			if n := strings.Count(value, syn.Open); n > 1 {
 				return fmt.Errorf("mapping %d: inject_headers[%s] contains %d placeholders; at most one is allowed", i, name, n)
 			}
-			if secretName, _, _, ok := Placeholder(value, prefix); ok && !known[secretName] {
-				return fmt.Errorf("mapping %d: inject_headers[%s] references secret %q, which no credential provider maps", i, name, secretName)
+			ph, rest, state := FindPlaceholder(value, syn)
+			switch state {
+			case PlaceholderMalformed:
+				// A stray opener would otherwise be spliced literally into the
+				// upstream header, sending placeholder text as a credential.
+				return fmt.Errorf("mapping %d: inject_headers[%s] has a malformed placeholder (an opening %q with no closing %q)", i, name, syn.Open, syn.Close)
+			case PlaceholderFound:
+				if ph.Name == "" {
+					return fmt.Errorf("mapping %d: inject_headers[%s] has an empty placeholder name", i, name)
+				}
+				if !known[ph.Name] {
+					return fmt.Errorf("mapping %d: inject_headers[%s] references secret %q, which no credential provider maps", i, name, ph.Name)
+				}
+				if strings.Contains(rest, syn.Close) {
+					return fmt.Errorf("mapping %d: inject_headers[%s] has a stray closing %q outside a placeholder", i, name, syn.Close)
+				}
+			case PlaceholderNone:
+				if strings.Contains(value, syn.Close) {
+					return fmt.Errorf("mapping %d: inject_headers[%s] has a stray closing %q outside a placeholder", i, name, syn.Close)
+				}
 			}
 			// Two configured names that canonicalise to the same header
 			// would make which value wins depend on map iteration order,
@@ -249,25 +290,66 @@ func (c Config) knownSecretNames() map[string]bool {
 	return known
 }
 
-// Placeholder locates the first credential placeholder in a configured
-// header value. It returns the secret name and the placeholder's byte range
-// in value. A secret name is a run of [A-Za-z0-9_.-]; a bare prefix with no
-// name after it is not a placeholder. Validation and resolution both use
-// this one parser so they cannot disagree.
-func Placeholder(value, prefix string) (name string, start, end int, ok bool) {
-	i := strings.Index(value, prefix)
+// PlaceholderState is what FindPlaceholder found in a header value.
+type PlaceholderState int
+
+const (
+	// PlaceholderNone: the value carries no placeholder and is used as-is.
+	PlaceholderNone PlaceholderState = iota
+	// PlaceholderFound: one well-formed placeholder; Name and the byte
+	// range are set.
+	PlaceholderFound
+	// PlaceholderMalformed: an opening delimiter with no closing one. The
+	// value must never be sent upstream: the literal placeholder text would
+	// go out as the credential.
+	PlaceholderMalformed
+)
+
+// Placeholder is one located credential placeholder in a header value.
+// Start..End spans the whole placeholder, delimiters included, so replacing
+// that range with the secret yields the upstream value.
+type Placeholder struct {
+	Name       string
+	Start, End int
+}
+
+// FindPlaceholder locates the first placeholder in a configured header
+// value. Validation and resolution both use this one parser so they cannot
+// disagree. rest is the value after the placeholder (or the whole value when
+// there is none), so a caller can check for strays.
+func FindPlaceholder(value string, syn PlaceholderSyntax) (ph Placeholder, rest string, state PlaceholderState) {
+	i := strings.Index(value, syn.Open)
 	if i < 0 {
-		return "", 0, 0, false
+		return Placeholder{}, value, PlaceholderNone
 	}
-	start = i + len(prefix)
-	end = start
-	for end < len(value) && isNameByte(value[end]) {
-		end++
+	nameStart := i + len(syn.Open)
+	rel := strings.Index(value[nameStart:], syn.Close)
+	if rel < 0 {
+		return Placeholder{}, "", PlaceholderMalformed
 	}
-	if end == start {
-		return "", 0, 0, false
+	nameEnd := nameStart + rel
+	end := nameEnd + len(syn.Close)
+	return Placeholder{Name: value[nameStart:nameEnd], Start: i, End: end}, value[end:], PlaceholderFound
+}
+
+// isValidHeaderName enforces the RFC 9110 token rule for a header name:
+// printable US-ASCII excluding separators. A looser check let names like
+// "X-Key(" or "X-Key@host" through startup, each of which then produced a
+// request the transport refused to write.
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
 	}
-	return value[start:end], i, end, true
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 32 || c >= 127 {
+			return false
+		}
+		if strings.IndexByte(`()<>@,;:\"/[]?={}`, c) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func isPort(p string) bool {

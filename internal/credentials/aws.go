@@ -33,12 +33,18 @@ const fetchTimeout = 5 * time.Second
 type AWSSecretsManager struct {
 	arns map[string]string // secret name → ARN or secret id
 	ttl  time.Duration
+	// errorTTL is how long a failed fetch is remembered. Short, so a
+	// transient throttle or timeout cannot pin a credential as unavailable
+	// for the full value TTL; long enough that a continuing outage costs at
+	// most one AWS call per secret per window instead of one per request.
+	errorTTL time.Duration
 
 	// fetch performs the AWS call. It is a field so tests can substitute it.
 	fetch func(ctx context.Context, arn string) ([]byte, error)
 
-	mu    sync.Mutex
-	cache map[string]cacheEntry
+	mu      sync.Mutex
+	cache   map[string]cacheEntry
+	pending map[string]chan struct{} // one goroutine fetches a cold secret; others wait
 }
 
 type cacheEntry struct {
@@ -65,9 +71,11 @@ func NewAWSSecretsManager(ctx context.Context, region string, arns map[string]st
 	}
 	client := secretsmanager.NewFromConfig(cfg)
 	return &AWSSecretsManager{
-		arns:  arns,
-		ttl:   ttl,
-		cache: make(map[string]cacheEntry),
+		arns:     arns,
+		ttl:      ttl,
+		errorTTL: 5 * time.Second,
+		cache:    make(map[string]cacheEntry),
+		pending:  make(map[string]chan struct{}),
 		fetch: func(ctx context.Context, arn string) ([]byte, error) {
 			return fetchSecretValue(ctx, client, arn)
 		},
@@ -75,9 +83,11 @@ func NewAWSSecretsManager(ctx context.Context, region string, arns map[string]st
 }
 
 // Get returns a copy of the named secret, fetching it when its cache entry
-// is missing or older than the TTL. Errors are cached for the same TTL as
-// values, so a secret that is missing in AWS does not cost every denied
-// request an API call.
+// is missing or stale. A cold fetch is single-flight: concurrent callers for
+// the same name wait on one AWS call instead of each making their own — a
+// herd of fetches is exactly what trips AWS throttling, and a throttled
+// straggler must not become the cached result. A failed fetch is remembered
+// for errorTTL, a successful one for ttl.
 func (a *AWSSecretsManager) Get(secretName string) ([]byte, error) {
 	arn, ok := a.arns[secretName]
 	if !ok {
@@ -85,29 +95,59 @@ func (a *AWSSecretsManager) Get(secretName string) ([]byte, error) {
 	}
 
 	a.mu.Lock()
-	if e, ok := a.cache[secretName]; ok && time.Since(e.at) < a.ttl {
+	if e, ok := a.cache[secretName]; ok {
+		fresh := time.Since(e.at) < a.ttl
+		if e.err != nil {
+			fresh = time.Since(e.at) < a.errorTTL
+		}
+		if fresh {
+			a.mu.Unlock()
+			if e.err != nil {
+				return nil, e.err
+			}
+			return copyBytes(e.secret.b), nil
+		}
+	}
+	if done, ok := a.pending[secretName]; ok {
+		// Another goroutine is fetching this name: wait for it, then serve
+		// from the cache it filled.
 		a.mu.Unlock()
+		<-done
+		a.mu.Lock()
+		e, ok := a.cache[secretName]
+		a.mu.Unlock()
+		if !ok {
+			// The fetcher is between closing done and storing... it stores
+			// before closing, so this cannot happen; fail closed anyway.
+			return nil, fmt.Errorf("secret %q: %w", secretName, ErrNotFound)
+		}
 		if e.err != nil {
 			return nil, e.err
 		}
 		return copyBytes(e.secret.b), nil
 	}
+	done := make(chan struct{})
+	a.pending[secretName] = done
 	a.mu.Unlock()
 
 	// Fetch outside the lock so one slow call to AWS never stalls lookups
-	// for other secret names. A cold secret can therefore be fetched more
-	// than once under concurrency; every fetch returns the same value and
-	// the last writer wins. Holding the mutex across a network call would
-	// let one unreachable secret block every other lookup.
+	// for other secret names.
 	raw, err := a.fetch(context.Background(), arn)
 
 	a.mu.Lock()
+	// Whoever stores last wins, but the only writer for this name is this
+	// goroutine (single-flight), so the previous entry is necessarily stale.
+	if old, ok := a.cache[secretName]; ok {
+		old.secret.Release() // zero the bytes being replaced
+	}
 	entry := cacheEntry{at: time.Now(), err: err}
 	if err == nil {
 		entry.secret = NewSecret(raw)
 	}
 	a.cache[secretName] = entry
+	delete(a.pending, secretName)
 	a.mu.Unlock()
+	close(done) // waiters read the cache only after it is filled
 
 	if err != nil {
 		return nil, err
@@ -116,6 +156,14 @@ func (a *AWSSecretsManager) Get(secretName string) ([]byte, error) {
 }
 
 // fetchSecretValue is the real AWS call.
+//
+// Residual copy the gateway cannot zero: the SDK returns the secret as a Go
+// string (SecretString), whose backing array no Go code can overwrite. The
+// []byte this function returns is an independent, zeroable copy, and the
+// string becomes unreachable with the response object; until the runtime
+// collects it, one copy of the secret exists in memory. This is inherent to
+// the SDK's API, not a gap in the zeroing discipline the gateway applies to
+// everything it controls.
 func fetchSecretValue(ctx context.Context, client *secretsmanager.Client, arn string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()

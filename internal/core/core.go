@@ -126,8 +126,9 @@ type Mapping struct {
 	Arguments  []Argument `yaml:"arguments"   json:"arguments"`
 	// InjectHeaders are upstream header values exgress sets on an allowed
 	// request, replacing whatever the sandbox sent for those header names.
-	// Values may embed one credential placeholder. The sandbox's value for a
-	// listed header is removed even when the configured value is static.
+	// Values may embed one credential placeholder, written
+	// ${exgress.secrets.NAME} by default. The sandbox's value for a listed
+	// header is removed even when the configured value is static.
 	InjectHeaders map[string]string `yaml:"inject_headers" json:"inject_headers,omitempty"`
 	// UpstreamScheme is the scheme the forwarder uses for this mapping's
 	// upstream: "https" (the default) or "http". A mapping, not the
@@ -143,9 +144,13 @@ type Mapping struct {
 }
 
 // Credentials configures how credential placeholders are resolved. The
-// prefix defaults to DefaultPlaceholderPrefix.
+// delimiters default to DefaultPlaceholderSyntax.
 type Credentials struct {
-	PlaceholderPrefix string `yaml:"placeholder_prefix"`
+	// PlaceholderOpen and PlaceholderClose mark a placeholder in an injected
+	// header value: Open + secret name + Close. Both must be set to override
+	// the default.
+	PlaceholderOpen  string `yaml:"placeholder_open"`
+	PlaceholderClose string `yaml:"placeholder_close"`
 	// Static maps a secret name to the environment variable holding it.
 	Static *StaticCredentials `yaml:"static"`
 	// AWSSecretsManager maps a secret name to a secret ARN or id.
@@ -161,10 +166,6 @@ type AWSSecretsManagerCredentials struct {
 	Secrets         map[string]string `yaml:"secrets"`
 	CacheTTLSeconds int               `yaml:"cache_ttl_seconds"`
 }
-
-// DefaultPlaceholderPrefix is the credential placeholder prefix unless the
-// configuration overrides it.
-const DefaultPlaceholderPrefix = "EXGRESS_VAULT_"
 
 // Argument is one extracted policy argument.
 type Argument struct {

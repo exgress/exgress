@@ -43,7 +43,7 @@ mappings:
       - name: amount
         from_body: amount
     inject_headers:
-      Authorization: Bearer EXGRESS_VAULT_STRIPE_KEY
+      Authorization: Bearer ${exgress.secrets.STRIPE_KEY}
     upstream_scheme: http
     rules:
       - name: refund.per_call_limit.tier2
@@ -176,7 +176,7 @@ func newHarness(t *testing.T, mutate func(*core.Config), secretValue string) *ha
 		evaluator = policy.NewHook(cfg.EvaluatorURL, cfg.EvaluatorToken, cfg.EvaluatorTimeoutMS)
 	}
 
-	resolver := credentials.NewResolver(cfg.PlaceholderPrefix(), mapProvider{values: map[string]string{"STRIPE_KEY": secretValue}})
+	resolver := credentials.NewResolver(cfg.PlaceholderSyntax(), mapProvider{values: map[string]string{"STRIPE_KEY": secretValue}})
 	srv := New(cfg, evaluator, rec, resolver)
 	// Every upstream connection is dialed at the local recorder; the request
 	// itself still carries the real SNI as its Host.
@@ -364,7 +364,7 @@ func TestUnresolvableCredentialDeniesFailClosed(t *testing.T) {
 	// inject_headers cannot resolve after the allow verdict.
 	// The mapping references a secret the (in-memory) provider does not hold.
 	h2 := newHarness(t, func(c *core.Config) {
-		c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer EXGRESS_VAULT_MISSING"}
+		c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer ${exgress.secrets.MISSING}"}
 		c.Credentials.Static.Env["MISSING"] = "EXG_TEST_MISSING" // satisfies config validation
 	}, "sk_live_real")
 	resp := h2.post(t, h2.token("team_allowed"), `{"amount": 4500}`, nil)

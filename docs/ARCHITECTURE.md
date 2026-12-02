@@ -113,7 +113,7 @@ flowchart TB
 
 - **Mapping config:** declarative YAML: `(host, path pattern, method)` → `tool_name` + argument extraction (JSON pointers into the JSON body and query) + optional `inject_headers`. Unmapped requests are denied fail-closed with a remediation hint naming the unmatched host/path.
 - **Argument extraction:** bodies are parsed once, arguments extracted per config, and only the extracted arguments leave the gateway (hook requests carry digests, not raw bodies — the privacy default). Oversized or malformed JSON denies fail-closed.
-- **Credential configuration:** `credentials.placeholder_prefix` (default `EXGRESS_VAULT_`) names the placeholder token; `credentials.static.env` maps secret names to environment variables; `credentials.aws_secrets_manager` maps secret names to ARNs. A mapping's `inject_headers` lists the upstream header values, which may embed one placeholder each.
+- **Credential configuration:** a placeholder in an injected header value is written `${exgress.secrets.NAME}`, where NAME is a key in the provider maps; the delimiters are configurable (`placeholder_open`/`placeholder_close`, both or neither). `credentials.static.env` maps secret names to environment variables; `credentials.aws_secrets_manager` maps secret names to ARNs. A mapping's `inject_headers` lists the upstream header values, which may embed exactly one placeholder each. Validation fails startup on a placeholder no provider maps, a stray or malformed delimiter, an invalid header name, or two names that differ only by case.
 
 ### Policy — internal/policy
 
@@ -127,17 +127,20 @@ flowchart TB
 
 [](#credentials)
 
-- **Placeholder resolution:** header values configured under `inject_headers` may contain one `EXGRESS_VAULT_<NAME>` placeholder (prefix configurable). Resolution happens only after an allow verdict; injection rewrites only the configured headers, and the sandbox's own value for those headers is removed whether or not a placeholder resolves. An unresolvable placeholder denies fail-closed with a remediation hint naming the placeholder.
-- **Providers:** static environment (read once at startup; startup fails if a listed variable is unset) and AWS Secrets Manager (lazy fetch, cached with a TTL). The `Provider` interface is the seam for BYO-vault implementations: new providers, not core changes.
-- **Secret hygiene:** secrets live in memory only, are never logged, never enter receipts, never appear in hook requests, and the resolved byte slices are zeroed after each request. There is no code path that writes a resolved secret to disk.
+- **Placeholder resolution:** header values configured under `inject_headers` may contain one `${exgress.secrets.NAME}` placeholder (delimiters configurable). Resolution happens only after an allow verdict; injection rewrites only the configured headers, and the sandbox's own value for those headers is removed whether or not a placeholder resolves. An unresolvable placeholder denies fail-closed with a remediation hint naming the placeholder — a malformed or half-configured one never reaches the wire as literal text.
+- **Providers:** static environment (read once at startup; startup fails if a listed variable is unset) and AWS Secrets Manager (lazy fetch, cached with a TTL; a cold fetch is single-flight so concurrent requests share one AWS call, a failed fetch is remembered for seconds — not the value TTL — so a transient throttle cannot pin a credential as unavailable, and a replaced cache entry is zeroed). The `Provider` interface is the seam for BYO-vault implementations: new providers, not core changes.
+- **Secret hygiene:** secrets live in memory only, are never logged, never enter receipts, never appear in hook requests, and every byte slice the gateway controls is zeroed after the request — on every exit path, panics included. The honesty clause: Go strings cannot be zeroed, so net/http's own copy of an injected header value, and the SDK's string copy of an AWS secret, persist until the runtime collects them. The transport is configured so nothing retains them beyond that (see Forwarder). The guarantee is "not retained, not logged, not receipted, not sent anywhere but the mapped upstream" — not "erased from memory". There is no code path that writes a resolved secret to disk.
 
 ### Forwarder — internal/forwarder
 
 [](#forwarder)
 
-- **Upstream reconstruction:** the upstream URL is rebuilt from the forwarded SNI, scheme, port, and path — never from the request's `Host` header. The upstream `Host` header is the SNI; `vercel-*` forwarding headers are stripped; hop-by-hop headers are not forwarded.
-- **Connection pool:** one `http.Transport` per gateway with keep-alive and idle-connection reuse, so the upstream leg does not pay a TLS handshake per request.
-- **Response relay:** status, headers, and body are copied to the sandbox response unchanged. An upstream connection failure or timeout returns `502 upstream_unavailable` and a receipt; it never becomes an allow-shaped response.
+- **Upstream reconstruction:** the upstream URL is rebuilt from the forwarded SNI, the mapping's pinned scheme and port, and the path — never from the request's `Host` header. The upstream `Host` header is the SNI. A mapping pins `upstream_scheme` (https by default; http is an explicit opt-in) and an optional `upstream_port`; a forwarded scheme or port that disagrees is denied as `upstream_mismatch`, so sandbox code cannot downgrade the connection to cleartext or move it to another port on the same host.
+- **Path integrity:** the raw forwarded path is denied at the vendor boundary if it contains a `.` or `..` segment, raw or percent-encoded — mapping matches on the raw path, so `/v1/refunds/../v1/charges` would match the refunds mapping while any normalizing edge serves `/v1/charges` under it.
+- **Header hygiene:** `vercel-*` forwarding headers, hop-by-hop headers, the inbound `Host` and `Content-Length` are never forwarded. Client-forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, …) are stripped so sandbox code cannot assert a source address to an internal upstream — the classic IP-allowlist bypass. Injected headers replace the sandbox's value for that name outright, case-insensitively.
+- **No redirect following:** a 3xx from the upstream is its answer and is relayed as-is, `Location` included. The client never follows one — a mapped upstream answering 302 must not be able to send the gateway's credential to an arbitrary destination (reproduced on the wire during review; regression-tested).
+- **Connection pool:** one `http.Transport` per gateway with keep-alive and idle-connection reuse, so the upstream leg does not pay a TLS handshake per request. The HTTP/2 encoder's dynamic table is disabled (`MaxEncoderHeaderTableSize: 1`): with the default table the connection indexes header values and re-sends later requests as tiny references — measured ~85 bytes per request — which keeps an injected credential in the pooled connection's memory, across requests, out of reach of the zeroing the gateway does. The cost is a few bytes per request.
+- **Response relay:** status, headers, and body are copied to the sandbox response unchanged. An upstream connection failure or timeout returns `502 upstream_unavailable` and a receipt; it never becomes an allow-shaped response. A sandbox that disconnects mid-response is receipted with the policy verdict and upstream status, not as an upstream failure — for a completed non-idempotent call, that distinction is the evidence.
 
 ### Receipts — internal/receipts
 
@@ -197,7 +200,7 @@ sequenceDiagram
     EX->>EX: map by forwarded SNI, extract arguments — 256KB cap
     EX->>EV: hook request — identity, request digest, arguments
     EV-->>EX: allow — rule, policy_version, snapshot_id
-    EX->>EX: resolve EXGRESS_VAULT_* placeholder
+    EX->>EX: resolve ${exgress.secrets.*} placeholder
     EX->>UP: forward upstream — credential injected, Host = SNI, keep-alive pool
     UP-->>EX: response
     EX->>EX: write receipt — with upstream status

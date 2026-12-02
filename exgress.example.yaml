@@ -44,9 +44,11 @@ listen_addr: ":8080"
 # providers at request time; an unresolvable placeholder denies the request
 # fail-closed.
 credentials:
-  # Placeholder prefix. A header value of "EXGRESS_VAULT_STRIPE_KEY" means
-  # "the secret named STRIPE_KEY from the providers below".
-  placeholder_prefix: EXGRESS_VAULT_
+  # A placeholder is written ${exgress.secrets.NAME}, where NAME is a key in
+  # one of the provider maps below. Both delimiters can be overridden — set
+  # both or neither.
+  # placeholder_open: "${secret:"
+  # placeholder_close: "}"
 
   # Static provider: secrets come from environment variables, read once at
   # startup. The key is the secret name; the value is the environment
@@ -80,7 +82,14 @@ mappings:
       - name: payment_intent
         from_body: payment_intent
     inject_headers:
-      Authorization: Bearer EXGRESS_VAULT_STRIPE_SECRET_KEY
+      Authorization: Bearer ${exgress.secrets.STRIPE_SECRET_KEY}
+    # The mapping pins where the request goes. scheme defaults to https;
+    # http is an explicit opt-in for a plain-text internal upstream. A
+    # forwarded scheme or port that disagrees with the mapping is denied, so
+    # sandbox code cannot downgrade the connection or move it to another
+    # port on the same host.
+    # upstream_scheme: https
+    # upstream_port: "443"
     rules:
       - name: refund.per_call_limit.tier2
         type: numeric_max

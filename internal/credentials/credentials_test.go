@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func (f *fakeProvider) callCount() int {
 }
 
 func newResolver(providers ...Provider) *Resolver {
-	return NewResolver(core.DefaultPlaceholderPrefix, providers...)
+	return NewResolver(core.DefaultPlaceholderSyntax, providers...)
 }
 
 // mustResolve asserts that a configured value resolves to want.
@@ -63,19 +64,10 @@ func TestResolveBareAndEmbeddedPlaceholders(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"STRIPE_KEY": []byte("sk_live_real")}}
 	r := newResolver(p)
 
-	mustResolve(t, r, "EXGRESS_VAULT_STRIPE_KEY", "sk_live_real")
-	mustResolve(t, r, "Bearer EXGRESS_VAULT_STRIPE_KEY", "Bearer sk_live_real")
-	mustResolve(t, r, "EXGRESS_VAULT_STRIPE_KEY,extra", "sk_live_real,extra")
-	mustResolve(t, r, "a EXGRESS_VAULT_STRIPE_KEY b", "a sk_live_real b")
-}
-
-func TestResolveNameEndsAtFirstNonNameByte(t *testing.T) {
-	p := &fakeProvider{values: map[string][]byte{"SHORT": []byte("s"), "SHORT_LONG": []byte("sl")}}
-	r := newResolver(p)
-	// "SHORT_LONG" is one name: the underscore is a name byte.
-	mustResolve(t, r, "EXGRESS_VAULT_SHORT_LONG", "sl")
-	// "SHORT" followed by "!" is the short name.
-	mustResolve(t, r, "EXGRESS_VAULT_SHORT!", "s!")
+	mustResolve(t, r, "${exgress.secrets.STRIPE_KEY}", "sk_live_real")
+	mustResolve(t, r, "Bearer ${exgress.secrets.STRIPE_KEY}", "Bearer sk_live_real")
+	mustResolve(t, r, "${exgress.secrets.STRIPE_KEY},extra", "sk_live_real,extra")
+	mustResolve(t, r, "a ${exgress.secrets.STRIPE_KEY} b", "a sk_live_real b")
 }
 
 func TestResolveStaticValueNeverConsultsAProvider(t *testing.T) {
@@ -88,14 +80,9 @@ func TestResolveStaticValueNeverConsultsAProvider(t *testing.T) {
 	}
 }
 
-func TestResolveBarePrefixIsNotAPlaceholder(t *testing.T) {
-	r := newResolver(&fakeProvider{})
-	mustResolve(t, r, "EXGRESS_VAULT_", "EXGRESS_VAULT_")
-}
-
 func TestResolveUnknownSecretDeniesFailClosed(t *testing.T) {
 	r := newResolver(&fakeProvider{})
-	value, deny, denied := r.Resolve("Bearer EXGRESS_VAULT_NOPE")
+	value, deny, denied := r.Resolve("Bearer ${exgress.secrets.NOPE}")
 	if !denied {
 		t.Fatal("an unknown secret must deny")
 	}
@@ -116,8 +103,8 @@ func TestResolveFallsThroughToNextProviderOnNotFound(t *testing.T) {
 	first := &fakeProvider{values: map[string][]byte{"A": []byte("a")}}
 	second := &fakeProvider{values: map[string][]byte{"B": []byte("b")}}
 	r := newResolver(first, second)
-	mustResolve(t, r, "EXGRESS_VAULT_A", "a")
-	mustResolve(t, r, "EXGRESS_VAULT_B", "b")
+	mustResolve(t, r, "${exgress.secrets.A}", "a")
+	mustResolve(t, r, "${exgress.secrets.B}", "b")
 }
 
 func TestResolveProviderOutageDeniesAndDoesNotFallThrough(t *testing.T) {
@@ -128,7 +115,7 @@ func TestResolveProviderOutageDeniesAndDoesNotFallThrough(t *testing.T) {
 	second := &fakeProvider{values: map[string][]byte{"K": []byte("fallback")}}
 	r := newResolver(first, second)
 
-	_, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	_, deny, denied := r.Resolve("${exgress.secrets.K}")
 	if !denied || deny.Code != core.CodeCredentialUnavailable {
 		t.Fatalf("an outage must deny: denied=%v %+v", denied, deny)
 	}
@@ -142,7 +129,7 @@ func TestResolveProviderOutageDeniesAndDoesNotFallThrough(t *testing.T) {
 
 func TestResolveRefusesEmptySecret(t *testing.T) {
 	r := newResolver(&fakeProvider{values: map[string][]byte{"K": nil}})
-	value, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	value, deny, denied := r.Resolve("${exgress.secrets.K}")
 	if !denied || deny.Code != core.CodeCredentialUnavailable || value.Bytes() != nil {
 		t.Fatalf("an empty secret must never be injected: denied=%v %+v", denied, deny)
 	}
@@ -151,7 +138,7 @@ func TestResolveRefusesEmptySecret(t *testing.T) {
 func TestReleaseZeroesMemory(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"K": []byte("supersecret")}}
 	r := newResolver(p)
-	value, _, denied := r.Resolve("Bearer EXGRESS_VAULT_K")
+	value, _, denied := r.Resolve("Bearer ${exgress.secrets.K}")
 	if denied {
 		t.Fatal("unexpected deny")
 	}
@@ -168,10 +155,10 @@ func TestReleaseZeroesMemory(t *testing.T) {
 func TestResolveDoesNotMutateTheProvidersCopy(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"K": []byte("supersecret")}}
 	r := newResolver(p)
-	value, _, _ := r.Resolve("EXGRESS_VAULT_K")
+	value, _, _ := r.Resolve("${exgress.secrets.K}")
 	value.Release()
 	// The provider's stored value is untouched: a second resolve still works.
-	value2, _, denied := r.Resolve("EXGRESS_VAULT_K")
+	value2, _, denied := r.Resolve("${exgress.secrets.K}")
 	if denied {
 		t.Fatal("unexpected deny")
 	}
@@ -181,23 +168,45 @@ func TestResolveDoesNotMutateTheProvidersCopy(t *testing.T) {
 	}
 }
 
-func TestCustomPrefix(t *testing.T) {
+func TestCustomDelimiters(t *testing.T) {
 	p := &fakeProvider{values: map[string][]byte{"K": []byte("v")}}
-	r := NewResolver("SECRET__", p)
-	mustResolve(t, r, "Bearer SECRET__K", "Bearer v")
-	// Under a custom prefix the default prefix is ordinary text.
-	mustResolve(t, r, "EXGRESS_VAULT_K", "EXGRESS_VAULT_K")
+	r := NewResolver(core.PlaceholderSyntax{Open: "<<secret:", Close: ">>"}, p)
+	mustResolve(t, r, "Bearer <<secret:K>>", "Bearer v")
+	// Under custom delimiters the default syntax is ordinary text.
+	mustResolve(t, r, "${exgress.secrets.K}", "${exgress.secrets.K}")
 }
 
-func TestTruncateKeepsReasonsBounded(t *testing.T) {
-	if got := truncate("short", 200); got != "short" {
-		t.Fatalf("short strings must pass through, got %q", got)
+func TestMalformedPlaceholderDenies(t *testing.T) {
+	// An opening delimiter with no closing one must never be sent upstream:
+	// spliced literally, the placeholder text would go out as the credential.
+	p := &fakeProvider{values: map[string][]byte{"K": []byte("v")}}
+	r := newResolver(p)
+	value, deny, denied := r.Resolve("Bearer ${exgress.secrets.K")
+	if !denied || value.Bytes() != nil {
+		t.Fatalf("a malformed placeholder must deny with no value: denied=%v value=%q", denied, value.Bytes())
 	}
-	long := strings.Repeat("x", 300)
-	// The ellipsis is three bytes; the body is capped at the limit.
-	if got := truncate(long, 200); len(got) != 203 || !strings.HasSuffix(got, "…") {
-		t.Fatalf("long strings must be truncated, got %d bytes", len(got))
+	if deny.Code != core.CodeCredentialUnavailable {
+		t.Fatalf("code = %q, want %q", deny.Code, core.CodeCredentialUnavailable)
 	}
+	if p.callCount() != 0 {
+		t.Fatal("a malformed placeholder must not consult a provider")
+	}
+}
+
+func TestNameIsEverythingBetweenDelimiters(t *testing.T) {
+	// With a closing delimiter the name no longer needs a character-class
+	// terminator: spaces, dots, slashes and unicode are all part of it.
+	p := &fakeProvider{values: map[string][]byte{
+		"my key":     []byte("a"),
+		"a/b":        []byte("b"),
+		"x.y-z_9":    []byte("c"),
+		"\u00e9tape": []byte("d"),
+	}}
+	r := newResolver(p)
+	mustResolve(t, r, "Bearer ${exgress.secrets.my key}", "Bearer a")
+	mustResolve(t, r, "Bearer ${exgress.secrets.a/b}", "Bearer b")
+	mustResolve(t, r, "Bearer ${exgress.secrets.x.y-z_9}", "Bearer c")
+	mustResolve(t, r, "Bearer ${exgress.secrets.\u00e9tape}", "Bearer d")
 }
 
 // --- static provider -------------------------------------------------------
@@ -294,10 +303,12 @@ func TestStaticReleaseZeroesAndCopiesAreIndependent(t *testing.T) {
 func newAWSForTest(t *testing.T, ttl time.Duration, fetch func(arn string) ([]byte, error)) *AWSSecretsManager {
 	t.Helper()
 	return &AWSSecretsManager{
-		arns:  map[string]string{"K": "arn:aws:secretsmanager:us-east-1:1:secret:K"},
-		ttl:   ttl,
-		cache: make(map[string]cacheEntry),
-		fetch: func(_ context.Context, arn string) ([]byte, error) { return fetch(arn) },
+		arns:     map[string]string{"K": "arn:aws:secretsmanager:us-east-1:1:secret:K"},
+		ttl:      ttl,
+		errorTTL: 5 * time.Second,
+		cache:    make(map[string]cacheEntry),
+		pending:  make(map[string]chan struct{}),
+		fetch:    func(_ context.Context, arn string) ([]byte, error) { return fetch(arn) },
 	}
 }
 
@@ -371,8 +382,13 @@ func TestAWSGetReturnsIndependentCopies(t *testing.T) {
 	}
 }
 
-func TestAWSConcurrentGetIsSafe(t *testing.T) {
-	a := newAWSForTest(t, time.Hour, func(string) ([]byte, error) { return []byte("v"), nil })
+func TestAWSConcurrentColdGetFetchesOnce(t *testing.T) {
+	var calls atomic.Int32
+	a := newAWSForTest(t, time.Hour, func(string) ([]byte, error) {
+		calls.Add(1)
+		return []byte("v"), nil
+	})
+
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
@@ -384,7 +400,64 @@ func TestAWSConcurrentGetIsSafe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	a.Release()
+	// A herd of cold fetches is exactly what trips AWS throttling, and a
+	// throttled straggler must not become the cached result.
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("50 concurrent cold Gets must share one fetch, saw %d", n)
+	}
+}
+
+func TestAWSTransientErrorExpiresQuickly(t *testing.T) {
+	// A throttle or timeout must not pin the credential as unavailable for
+	// the full value TTL; one bad AWS response costs a few seconds, not
+	// five minutes.
+	calls := 0
+	errTTL := 30 * time.Millisecond
+	a := newAWSForTest(t, time.Hour, func(string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("aws secrets manager: throttled")
+		}
+		return []byte("recovered"), nil
+	})
+	a.errorTTL = errTTL
+
+	if _, err := a.Get("K"); err == nil {
+		t.Fatal("the first Get must see the throttle")
+	}
+	if _, err := a.Get("K"); err == nil || calls != 1 {
+		t.Fatalf("within the error TTL the error is served from cache: calls=%d err=%v", calls, err)
+	}
+	time.Sleep(errTTL + 20*time.Millisecond)
+	b, err := a.Get("K")
+	if err != nil || string(b) != "recovered" {
+		t.Fatalf("after the error TTL the fetch must retry and succeed: %q %v (calls=%d)", b, err, calls)
+	}
+}
+
+func TestAWSOverwrittenEntryIsZeroed(t *testing.T) {
+	value := "v1"
+	a := newAWSForTest(t, 40*time.Millisecond, func(string) ([]byte, error) {
+		return []byte(value), nil
+	})
+
+	b1, _ := a.Get("K")
+	if string(b1) != "v1" {
+		t.Fatalf("first fetch: %q", b1)
+	}
+	a.mu.Lock()
+	stale := a.cache["K"].secret.b // the bytes that must be zeroed on overwrite
+	a.mu.Unlock()
+
+	value = "v2"
+	time.Sleep(60 * time.Millisecond)
+	b2, _ := a.Get("K")
+	if string(b2) != "v2" {
+		t.Fatalf("second fetch: %q", b2)
+	}
+	if !bytes.Equal(stale, make([]byte, len(stale))) {
+		t.Fatalf("the replaced cache entry's bytes must be zeroed, got %q", stale)
+	}
 }
 
 func TestAWSValidatesConfiguration(t *testing.T) {
@@ -407,13 +480,13 @@ func TestAWSValidatesConfiguration(t *testing.T) {
 func TestResolveOutcomesAreUnambiguous(t *testing.T) {
 	r := newResolver(&fakeProvider{values: map[string][]byte{"K": []byte("v")}})
 
-	value, deny, denied := r.Resolve("EXGRESS_VAULT_K")
+	value, deny, denied := r.Resolve("${exgress.secrets.K}")
 	if denied || deny.Code != "" || len(value.Bytes()) == 0 {
 		t.Fatalf("a successful resolution must return denied=false, an empty deny, and a value: denied=%v deny=%+v", denied, deny)
 	}
 	value.Release()
 
-	_, deny, denied = r.Resolve("EXGRESS_VAULT_MISSING")
+	_, deny, denied = r.Resolve("${exgress.secrets.MISSING}")
 	if !denied || deny.Code == "" {
 		t.Fatalf("a failed resolution must return denied=true with a populated deny: denied=%v deny=%+v", denied, deny)
 	}

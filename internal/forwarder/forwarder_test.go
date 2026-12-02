@@ -572,3 +572,125 @@ func TestForwardNeverFollowsRedirects(t *testing.T) {
 		t.Fatalf("the redirect target received %q — the gateway followed a redirect and leaked the credential", got)
 	}
 }
+
+// TestForwardStripsClientForwardingHeaders: the sandbox must not be able to
+// assert a source address to the upstream. X-Forwarded-For reaching an
+// internal upstream verbatim is the classic IP-allowlist bypass.
+func TestForwardStripsClientForwardingHeaders(t *testing.T) {
+	u := newUpstream(t)
+	h, p := u.hostPort(t)
+	rec := &core.RequestRecord{
+		Method: "GET", Host: h, Port: p, Scheme: "http", Path: "/x",
+		Headers: map[string]string{
+			"X-Forwarded-For":   "10.0.0.1",
+			"X-Real-IP":         "127.0.0.1",
+			"Forwarded":         "for=10.0.0.1;host=internal",
+			"X-Original-URL":    "http://internal/admin",
+			"X-Forwarded-Proto": "https",
+			"X-Keep-Me":         "yes",
+		},
+	}
+	if _, _, err := run(t, rec, nil, nil); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	req, _ := u.last(t)
+	for _, name := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Original-Url", "X-Forwarded-Proto"} {
+		if got := req.Header.Get(name); got != "" {
+			t.Fatalf("%s must not reach the upstream, got %q", name, got)
+		}
+	}
+	if req.Header.Get("X-Keep-Me") != "yes" {
+		t.Fatal("ordinary headers must still pass through")
+	}
+}
+
+// countingConn counts bytes written on the wire, per connection.
+type countingConn struct {
+	net.Conn
+	written *atomic.Int64
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.written.Add(int64(n))
+	return n, err
+}
+
+// TestForwardHTTP2DoesNotIndexCredentials pins the HPACK setting in New.
+//
+// With Go's default dynamic table the HTTP/2 encoder keeps a header value
+// indexed on the connection and later requests reference it by index rather
+// than re-sending it. For an injected credential that means a copy lives in
+// the pooled connection — across requests, out of reach of the zeroing
+// Forward does. With MaxEncoderHeaderTableSize: 1 nothing is indexed, so
+// every request carries its own full header.
+//
+// The signal: with indexing, re-sending the same long credential costs a
+// tiny indexed reference instead of the full bytes, so the second send is
+// ~len(credential) smaller than the first. Without indexing, both sends
+// cost the same. Measured on the wire through the forwarder's own
+// DialContext, and only through New, so the option under test is the one
+// New sets. (An earlier version compared steady-state requests with each
+// other and passed with the fix removed — the drop happens between the
+// first send and every re-send, not between re-sends.)
+func TestForwardHTTP2DoesNotIndexCredentials(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	srvHost, srvPort, _ := net.SplitHostPort(srv.Listener.Addr().String())
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	var written atomic.Int64
+	f := New(Options{
+		UpstreamTimeout: 5 * time.Second,
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: srvHost},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+			return &countingConn{Conn: c, written: &written}, nil
+		},
+	})
+
+	rec := &core.RequestRecord{Method: "POST", Host: srvHost, Port: srvPort, Scheme: "https", Path: "/v1/refunds"}
+	body := bytes.Repeat([]byte("x"), 100)
+	// Long enough that an indexed reference cannot be mistaken for a full
+	// send.
+	credential := "Bearer sk_live_" + strings.Repeat("S", 64)
+
+	sizeOf := func(cred string) int64 {
+		before := written.Load()
+		if _, err := f.Forward(context.Background(), httptest.NewRecorder(), rec, body, map[string][]byte{"Authorization": []byte(cred)}); err != nil {
+			t.Fatalf("forward: %v", err)
+		}
+		return written.Load() - before
+	}
+
+	// Warm the connection: pay the TLS handshake, let the default table
+	// index everything it wants. Two warm-ups so the measured pair is
+	// steady state on one connection.
+	sizeOf("Bearer warmup-1")
+	sizeOf("Bearer warmup-2")
+
+	first := sizeOf(credential)  // first send of the long credential: full bytes either way
+	repeat := sizeOf(credential) // re-send: indexed reference if the table retains values
+
+	t.Logf("first=%d repeat=%d credential=%d bytes", first, repeat, len(credential))
+	if first-repeat > 16 {
+		t.Fatalf("re-sending the credential wrote %d fewer bytes than the first send (%d -> %d): the connection is indexing the credential into its HPACK table instead of re-sending it", first-repeat, first, repeat)
+	}
+	// Both sends must genuinely carry the credential. HPACK Huffman-codes
+	// the header block, so the byte difference is less than the raw length;
+	// the margin only needs to exclude an indexed reference, which is a few
+	// bytes.
+	without := sizeOf("Bearer x")
+	if first-without < int64(len(credential))/2 {
+		t.Fatalf("the first send (%d bytes) is not larger than a minimal request (%d bytes) by enough to contain the %d-byte credential", first, without, len(credential))
+	}
+}

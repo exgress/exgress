@@ -103,7 +103,7 @@ func serve(args []string) error {
 			releasers = append(releasers, p)
 		}
 	}
-	resolver := credentials.NewResolver(cfg.PlaceholderPrefix(), providers...)
+	resolver := credentials.NewResolver(cfg.PlaceholderSyntax(), providers...)
 
 	// Receipts sink: the gateway refuses to run without evidence. A receipts
 	// failure is a startup failure, not a warning.

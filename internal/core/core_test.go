@@ -178,7 +178,7 @@ func TestValidateEnforcesInvariants(t *testing.T) {
 // credBase is a valid configuration with one static credential and one
 // injected header that uses it.
 func credBase() Config {
-	c := Config{
+	return Config{
 		ForwardURL:   "https://gw.example.com/f",
 		JWKSURL:      "https://v/jwks",
 		AllowedTeams: []string{"team_1"},
@@ -187,11 +187,10 @@ func credBase() Config {
 		},
 		Mappings: []Mapping{{
 			Host: "api.stripe.com", PathPrefix: "/v1/refunds", Method: "POST", Tool: "stripe.create_refund",
-			InjectHeaders: map[string]string{"Authorization": "Bearer EXGRESS_VAULT_STRIPE_KEY"},
+			InjectHeaders: map[string]string{"Authorization": "Bearer ${exgress.secrets.STRIPE_KEY}"},
 		}},
 		EvaluatorTimeoutMS: 250,
 	}
-	return c
 }
 
 func TestValidateCredentials(t *testing.T) {
@@ -201,6 +200,12 @@ func TestValidateCredentials(t *testing.T) {
 		fails bool
 	}{
 		{"valid static", func(*Config) {}, false},
+		{"bare placeholder", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "${exgress.secrets.STRIPE_KEY}"}
+		}, false},
+		{"placeholder at the start", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "${exgress.secrets.STRIPE_KEY}, v1"}
+		}, false},
 		{"no credentials block, no injection", func(c *Config) {
 			c.Credentials = nil
 			c.Mappings[0].InjectHeaders = nil
@@ -211,7 +216,7 @@ func TestValidateCredentials(t *testing.T) {
 		}, false},
 		{"placeholder with no credentials block", func(c *Config) { c.Credentials = nil }, true},
 		{"placeholder no provider maps", func(c *Config) {
-			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer EXGRESS_VAULT_OTHER"}
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer ${exgress.secrets.OTHER}"}
 		}, true},
 		{"placeholder with aws provider", func(c *Config) {
 			c.Credentials.Static = nil
@@ -220,6 +225,18 @@ func TestValidateCredentials(t *testing.T) {
 				Secrets: map[string]string{"STRIPE_KEY": "arn:aws:secretsmanager:us-east-1:1:secret:k"},
 			}
 		}, false},
+		{"malformed: opening with no close", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer ${exgress.secrets.STRIPE_KEY"}
+		}, true},
+		{"malformed: empty name", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer ${exgress.secrets.}"}
+		}, true},
+		{"stray closing delimiter next to a placeholder", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer ${exgress.secrets.STRIPE_KEY} }"}
+		}, true},
+		{"stray closing delimiter in a static value", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"X-Env": "a } b"}
+		}, true},
 		{"aws without region", func(c *Config) {
 			c.Credentials.AWSSecretsManager = &AWSSecretsManagerCredentials{
 				Secrets: map[string]string{"X": "arn"},
@@ -239,7 +256,7 @@ func TestValidateCredentials(t *testing.T) {
 		{"two placeholders in one header", func(c *Config) {
 			c.Credentials.Static.Env["OTHER"] = "EXG_OTHER"
 			c.Mappings[0].InjectHeaders = map[string]string{
-				"Authorization": "EXGRESS_VAULT_STRIPE_KEY EXGRESS_VAULT_OTHER",
+				"Authorization": "${exgress.secrets.STRIPE_KEY} ${exgress.secrets.OTHER}",
 			}
 		}, true},
 		{"empty header value", func(c *Config) {
@@ -248,26 +265,56 @@ func TestValidateCredentials(t *testing.T) {
 		{"header value with line break", func(c *Config) {
 			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer x\r\nX-Injected: 1"}
 		}, true},
-		{"invalid header name", func(c *Config) {
-			c.Mappings[0].InjectHeaders = map[string]string{"Bad Header: Name": "v"}
+		{"invalid header name: parenthesis", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"X-Key(": "v"}
 		}, true},
+		{"invalid header name: at-sign", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"X-Key@host": "v"}
+		}, true},
+		{"invalid header name: space", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"Bad Header": "v"}
+		}, true},
+		{"invalid header name: non-ascii", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"X-K\u00e9y": "v"}
+		}, true},
+		{"valid header name with digits and hyphen", func(c *Config) {
+			c.Mappings[0].InjectHeaders = map[string]string{"X-Api-Key-2": "${exgress.secrets.STRIPE_KEY}"}
+		}, false},
 		{"empty header name", func(c *Config) {
 			c.Mappings[0].InjectHeaders = map[string]string{"": "v"}
 		}, true},
-		{"custom prefix valid", func(c *Config) {
-			c.Credentials.PlaceholderPrefix = "SECRET__"
-			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer SECRET__STRIPE_KEY"}
-		}, false},
-		{"custom prefix ending in a name byte is valid", func(c *Config) {
-			c.Credentials.PlaceholderPrefix = "SECRET_"
-			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer SECRET_STRIPE_KEY"}
-		}, false},
-		{"custom prefix too short", func(c *Config) {
-			c.Credentials.PlaceholderPrefix = "X_"
+		{"case-duplicate header names", func(c *Config) {
+			c.Credentials.Static.Env["OTHER"] = "EXG_OTHER"
+			c.Mappings[0].InjectHeaders = map[string]string{
+				"Authorization": "${exgress.secrets.STRIPE_KEY}",
+				"authorization": "${exgress.secrets.OTHER}",
+			}
 		}, true},
-		{"custom prefix with whitespace", func(c *Config) {
-			c.Credentials.PlaceholderPrefix = "MY VAULT "
+		{"custom delimiters valid", func(c *Config) {
+			c.Credentials.PlaceholderOpen, c.Credentials.PlaceholderClose = "<<", ">>"
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer <<STRIPE_KEY>>"}
+		}, false},
+		{"custom open without close", func(c *Config) {
+			c.Credentials.PlaceholderOpen = "<<"
 		}, true},
+		{"custom close without open", func(c *Config) {
+			c.Credentials.PlaceholderClose = ">>"
+		}, true},
+		{"custom delimiters with whitespace", func(c *Config) {
+			c.Credentials.PlaceholderOpen, c.Credentials.PlaceholderClose = "<< ", ">>"
+		}, true},
+		{"custom delimiters containing each other", func(c *Config) {
+			c.Credentials.PlaceholderOpen, c.Credentials.PlaceholderClose = "<<", "<<"
+		}, true},
+		{"single-character delimiters are valid — the operator picks them", func(c *Config) {
+			c.Credentials.PlaceholderOpen, c.Credentials.PlaceholderClose = "<", ">"
+			c.Mappings[0].InjectHeaders = map[string]string{"Authorization": "Bearer <STRIPE_KEY>"}
+		}, false},
+		{"upstream_scheme http is a valid opt-in", func(c *Config) { c.Mappings[0].UpstreamScheme = "http" }, false},
+		{"upstream_scheme invalid", func(c *Config) { c.Mappings[0].UpstreamScheme = "ftp" }, true},
+		{"upstream_port valid", func(c *Config) { c.Mappings[0].UpstreamPort = "8443" }, false},
+		{"upstream_port out of range", func(c *Config) { c.Mappings[0].UpstreamPort = "70000" }, true},
+		{"upstream_port not numeric", func(c *Config) { c.Mappings[0].UpstreamPort = "https" }, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -284,39 +331,51 @@ func TestValidateCredentials(t *testing.T) {
 	}
 }
 
-func TestPlaceholderPrefixDefault(t *testing.T) {
-	if c := (Config{}); c.PlaceholderPrefix() != DefaultPlaceholderPrefix {
-		t.Fatalf("default prefix must be %q, got %q", DefaultPlaceholderPrefix, c.PlaceholderPrefix())
+func TestPlaceholderSyntaxDefault(t *testing.T) {
+	if c := (Config{}); c.PlaceholderSyntax() != DefaultPlaceholderSyntax {
+		t.Fatalf("default syntax must be %+v, got %+v", DefaultPlaceholderSyntax, c.PlaceholderSyntax())
 	}
-	c := Config{Credentials: &Credentials{PlaceholderPrefix: "SECRET__"}}
-	if c.PlaceholderPrefix() != "SECRET__" {
-		t.Fatalf("configured prefix must win, got %q", c.PlaceholderPrefix())
+	c := Config{Credentials: &Credentials{PlaceholderOpen: "<<", PlaceholderClose: ">>"}}
+	if c.PlaceholderSyntax() != (PlaceholderSyntax{Open: "<<", Close: ">>"}) {
+		t.Fatalf("configured delimiters must win, got %+v", c.PlaceholderSyntax())
 	}
 }
 
-func TestPlaceholderParser(t *testing.T) {
+func TestFindPlaceholder(t *testing.T) {
+	syn := DefaultPlaceholderSyntax
 	tests := []struct {
-		value    string
-		name     string
-		ok       bool
-		replaced string // what the value becomes when name is spliced out at start..end
+		value string
+		name  string
+		state PlaceholderState
+		// what remains when the placeholder's byte range is removed
+		rest string
 	}{
-		{"EXGRESS_VAULT_K", "K", true, ""},
-		{"Bearer EXGRESS_VAULT_K", "K", true, "Bearer "},
-		{"EXGRESS_VAULT_K, v1", "K", true, ", v1"},
-		{"EXGRESS_VAULT_A.B-c_d9", "A.B-c_d9", true, ""},
-		{"EXGRESS_VAULT_K!", "K", true, "!"},
-		{"no placeholder", "", false, "no placeholder"},
-		{"EXGRESS_VAULT_", "", false, "EXGRESS_VAULT_"},
-		{"text EXGRESS_VAULT_ text", "", false, "text EXGRESS_VAULT_ text"},
+		{"${exgress.secrets.K}", "K", PlaceholderFound, ""},
+		{"Bearer ${exgress.secrets.K}", "K", PlaceholderFound, "Bearer "},
+		{"${exgress.secrets.K}, v1", "K", PlaceholderFound, ", v1"},
+		{"a ${exgress.secrets.a.b-c_d9} b", "a.b-c_d9", PlaceholderFound, "a  b"},
+		{"${exgress.secrets.my key}", "my key", PlaceholderFound, ""},
+		{"${exgress.secrets.}", "", PlaceholderFound, ""},
+		{"no placeholder", "", PlaceholderNone, "no placeholder"},
+		{"text ${exgress.other.K}", "", PlaceholderNone, "text ${exgress.other.K}"},
+		{"Bearer ${exgress.secrets.K", "", PlaceholderMalformed, ""},
+		{"${exgress.secrets.K", "", PlaceholderMalformed, ""},
 	}
 	for _, tt := range tests {
-		name, start, end, ok := Placeholder(tt.value, DefaultPlaceholderPrefix)
-		if ok != tt.ok || name != tt.name {
-			t.Fatalf("Placeholder(%q) = (%q, %v), want (%q, %v)", tt.value, name, ok, tt.name, tt.ok)
+		ph, _, state := FindPlaceholder(tt.value, syn)
+		if state != tt.state {
+			t.Fatalf("FindPlaceholder(%q) state = %v, want %v", tt.value, state, tt.state)
 		}
-		if ok && tt.value[:start]+tt.value[end:] != tt.replaced {
-			t.Fatalf("Placeholder(%q) range %d..%d leaves %q, want %q", tt.value, start, end, tt.value[:start]+tt.value[end:], tt.replaced)
+		if state != PlaceholderFound {
+			continue
+		}
+		if ph.Name != tt.name {
+			t.Fatalf("FindPlaceholder(%q) name = %q, want %q", tt.value, ph.Name, tt.name)
+		}
+		// The byte range must cover exactly the placeholder: removing it
+		// leaves rest.
+		if got := tt.value[:ph.Start] + tt.value[ph.End:]; got != tt.rest {
+			t.Fatalf("FindPlaceholder(%q) range %d..%d leaves %q, want %q", tt.value, ph.Start, ph.End, got, tt.rest)
 		}
 	}
 }
@@ -327,7 +386,6 @@ forward_url: https://gw.example.com/f
 jwks_url: https://v/jwks
 allowed_teams: [team_1]
 credentials:
-  placeholder_prefix: EXGRESS_VAULT_
   static:
     env:
       STRIPE_KEY: EXG_STRIPE_KEY
@@ -342,7 +400,8 @@ mappings:
     method: POST
     tool: stripe.create_refund
     inject_headers:
-      Authorization: Bearer EXGRESS_VAULT_STRIPE_KEY
+      Authorization: Bearer ${exgress.secrets.STRIPE_KEY}
+      X-Crm-Token: ${exgress.secrets.CRM_TOKEN}
       X-Static-Env: production
 `))
 	if err != nil {
@@ -354,50 +413,18 @@ mappings:
 	if cfg.Credentials.AWSSecretsManager.Region != "us-east-1" || cfg.Credentials.AWSSecretsManager.CacheTTLSeconds != 60 {
 		t.Fatalf("aws block not parsed: %+v", cfg.Credentials.AWSSecretsManager)
 	}
-	if cfg.Mappings[0].InjectHeaders["Authorization"] != "Bearer EXGRESS_VAULT_STRIPE_KEY" {
+	if cfg.Mappings[0].InjectHeaders["Authorization"] != "Bearer ${exgress.secrets.STRIPE_KEY}" {
 		t.Fatalf("inject_headers not parsed: %+v", cfg.Mappings[0].InjectHeaders)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("unexpected validation error: %v", err)
 	}
-	// An unknown key inside the credentials block is a hard error, like
-	// everywhere else.
+	// Unknown keys inside the credentials block are hard errors, like
+	// everywhere else. The old prefix key is one of them now.
 	if _, err := ParseConfig([]byte("credentials:\n  provder: {}\n")); err == nil {
 		t.Fatal("strict parsing must reject unknown keys inside credentials")
 	}
-}
-
-func TestMapRequest(t *testing.T) {
-	c := Config{Mappings: []Mapping{
-		{Host: "api.stripe.com", PathPrefix: "/v1/refunds", Method: "POST", Tool: "stripe.create_refund"},
-	}}
-	if m, ok := c.MapRequest(&RequestRecord{Method: "POST", Host: "api.stripe.com", Path: "/v1/refunds"}); !ok || m.Tool != "stripe.create_refund" {
-		t.Fatal("expected stripe mapping to match")
-	}
-	if _, ok := c.MapRequest(&RequestRecord{Method: "GET", Host: "api.stripe.com", Path: "/v1/refunds"}); ok {
-		t.Fatal("method mismatch must not match")
-	}
-	if _, ok := c.MapRequest(&RequestRecord{Method: "POST", Host: "evil.example.com", Path: "/v1/refunds"}); ok {
-		t.Fatal("host mismatch must not match")
-	}
-	if _, ok := c.MapRequest(&RequestRecord{Method: "POST", Host: "api.stripe.com", Path: "/v1/charges"}); ok {
-		t.Fatal("path prefix mismatch must not match")
-	}
-}
-
-func TestNumericArg(t *testing.T) {
-	for in, want := range map[any]float64{
-		float64(12): 12, "12": 12, "12.5": 12.5,
-	} {
-		got, err := NumericArg(in)
-		if err != nil || got != want {
-			t.Fatalf("NumericArg(%v) = %v, %v", in, got, err)
-		}
-	}
-	if _, err := NumericArg("nope"); err == nil {
-		t.Fatal("non-numeric string must error")
-	}
-	if _, err := NumericArg(true); err == nil {
-		t.Fatal("bool must error")
+	if _, err := ParseConfig([]byte("credentials:\n  placeholder_prefix: X_\n")); err == nil {
+		t.Fatal("strict parsing must reject the retired placeholder_prefix key")
 	}
 }

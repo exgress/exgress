@@ -3,6 +3,7 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,14 +22,20 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("example config does not validate: %v", err)
 	}
-	if cfg.PlaceholderPrefix() != "EXGRESS_VAULT_" {
-		t.Fatalf("default prefix: %q", cfg.PlaceholderPrefix())
+	if cfg.PlaceholderSyntax() != DefaultPlaceholderSyntax {
+		t.Fatalf("default syntax: %+v", cfg.PlaceholderSyntax())
 	}
 	m := cfg.Mappings[0]
-	if m.InjectHeaders["Authorization"] != "Bearer EXGRESS_VAULT_STRIPE_SECRET_KEY" {
+	if m.InjectHeaders["Authorization"] != "Bearer ${exgress.secrets.STRIPE_SECRET_KEY}" {
 		t.Fatalf("inject_headers: %v", m.InjectHeaders)
 	}
 	if cfg.Credentials.Static.Env["STRIPE_SECRET_KEY"] != "EXGRESS_STRIPE_SECRET_KEY" {
 		t.Fatalf("static env: %v", cfg.Credentials.Static.Env)
+	}
+	// The retired open-form prefix must not come back: a name that runs to
+	// the next non-name byte was ambiguous (a trailing "_" belonged to both
+	// the prefix and the name) and easy to mis-splice.
+	if strings.Contains(string(b), "EXGRESS_VAULT_") || strings.Contains(string(b), "placeholder_prefix") {
+		t.Fatal("example still uses the retired open-form placeholder syntax")
 	}
 }

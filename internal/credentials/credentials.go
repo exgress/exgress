@@ -46,19 +46,21 @@ func (s Secret) Release() {
 
 // Resolver turns configured header values into concrete upstream values.
 type Resolver struct {
-	prefix    string
+	syn       core.PlaceholderSyntax
 	providers []Provider
 }
 
-// NewResolver builds a resolver over the configured providers. The prefix
-// must be non-empty; core validation guarantees it.
-func NewResolver(prefix string, providers ...Provider) *Resolver {
-	return &Resolver{prefix: prefix, providers: providers}
+// NewResolver builds a resolver over the configured providers.
+func NewResolver(syn core.PlaceholderSyntax, providers ...Provider) *Resolver {
+	if syn.Open == "" || syn.Close == "" {
+		syn = core.DefaultPlaceholderSyntax
+	}
+	return &Resolver{syn: syn, providers: providers}
 }
 
 // Resolve produces the upstream value for one configured header value. The
 // value may be a bare placeholder (the whole value is the secret), embed
-// exactly one placeholder (e.g. "Bearer EXGRESS_VAULT_STRIPE_KEY"), or
+// exactly one placeholder (e.g. "Bearer ${exgress.secrets.STRIPE_KEY}"), or
 // contain none (a static upstream value).
 //
 // It returns the value, a deny decision, and denied. Exactly one outcome
@@ -69,30 +71,38 @@ func NewResolver(prefix string, providers ...Provider) *Resolver {
 // everything, while reading a real denial's fields as empty lets everything
 // through. Test the flag.
 func (r *Resolver) Resolve(configured string) (value Secret, deny core.Decision, denied bool) {
-	name, start, end, ok := core.Placeholder(configured, r.prefix)
-	if !ok {
+	ph, _, state := core.FindPlaceholder(configured, r.syn)
+	switch state {
+	case core.PlaceholderNone:
 		// Static value: nothing to resolve. Returned as a Secret anyway so
 		// callers handle one type.
 		return NewSecret([]byte(configured)), core.Decision{}, false
+	case core.PlaceholderMalformed:
+		// Validation rejects this at startup, so reaching here means the
+		// running configuration diverged from what was validated. Splicing
+		// nothing would send the literal placeholder text upstream as the
+		// credential; deny instead.
+		return Secret{}, core.NewDeny(core.CodeCredentialUnavailable,
+			"an injected header value has a malformed credential placeholder; failing closed"), true
 	}
 
-	secret, err := r.lookup(name)
+	secret, err := r.lookup(ph.Name)
 	if err != nil {
 		d := core.NewDeny(core.CodeCredentialUnavailable,
-			fmt.Sprintf("credential %q could not be resolved; failing closed: %v", name, truncate(err.Error(), 200)))
+			fmt.Sprintf("credential %q could not be resolved; failing closed: %v", ph.Name, truncate(err.Error(), 200)))
 		// A rule the operator can find in the receipts, naming the secret
 		// (never its value).
-		d.Rule = "credential." + name
+		d.Rule = "credential." + ph.Name
 		return Secret{}, d, true
 	}
 	defer secret.Release()
 
-	// start..end spans the whole placeholder (prefix + name); splice the
-	// secret in its place.
-	out := make([]byte, 0, start+len(secret.b)+(len(configured)-end))
-	out = append(out, configured[:start]...)
+	// ph.Start..ph.End spans the whole placeholder, delimiters included;
+	// splice the secret in its place.
+	out := make([]byte, 0, ph.Start+len(secret.b)+(len(configured)-ph.End))
+	out = append(out, configured[:ph.Start]...)
 	out = append(out, secret.b...)
-	out = append(out, configured[end:]...)
+	out = append(out, configured[ph.End:]...)
 	return NewSecret(out), core.Decision{}, false
 }
 

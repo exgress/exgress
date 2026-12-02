@@ -44,7 +44,7 @@ type Server struct {
 // header values still work, placeholders deny.
 func New(cfg core.Config, evaluator policy.Evaluator, rec *receipts.Writer, resolver *credentials.Resolver) *Server {
 	if resolver == nil {
-		resolver = credentials.NewResolver(cfg.PlaceholderPrefix())
+		resolver = credentials.NewResolver(cfg.PlaceholderSyntax())
 	}
 	return &Server{
 		cfg:       cfg,

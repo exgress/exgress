@@ -74,6 +74,16 @@ func New(opts Options) *Forwarder {
 		TLSHandshakeTimeout:   positiveDurationOr(opts.TLSHandshakeTimeout, 10*time.Second),
 		ExpectContinueTimeout: time.Second,
 		TLSClientConfig:       opts.TLSClientConfig,
+		// Do not let the HTTP/2 connection remember header values. With the
+		// default HPACK dynamic table the encoder keeps an injected
+		// credential indexed on the connection and later requests reference
+		// it by index instead of re-sending it — measured: a steady-state
+		// request is ~85 bytes smaller with the table than without, exactly
+		// the size of the Authorization header. That copy lives in the
+		// connection for as long as it is pooled and is not reachable by the
+		// zeroing below. A table size of 1 byte holds no entries, so every
+		// request carries its own full header and nothing is retained.
+		HTTP2: &http.HTTP2Config{MaxEncoderHeaderTableSize: 1},
 	}
 	return &Forwarder{client: &http.Client{
 		Transport: tr,
@@ -133,10 +143,18 @@ type Result struct {
 // that name outright, so the sandbox's credential never reaches the
 // upstream.
 //
-// Values are byte slices because header values are secrets: Forward copies
-// each into the request and then zeroes its copy of the caller's slice, so
-// the secret exists as a Go string only inside the http.Transport, for as
-// long as it takes to write the request.
+// Values are byte slices because header values are secrets. Forward zeroes
+// the caller's slices on every exit path once the request has been written.
+// That is the whole of what the gateway can guarantee, and it is less than
+// "the secret is gone": net/http headers are strings, whose backing memory
+// Go never zeroes, so one immutable copy of each value exists from here
+// until the request object is collected. The transport is configured so
+// that nothing retains the value beyond that — the HTTP/2 connection does
+// not index it into its HPACK table (see New). Residual copies the gateway
+// cannot reach: the Go runtime's own buffers until GC, and any upstream
+// connection buffer the kernel or a TLS layer still holds. The guarantee is
+// "not retained, not logged, not receipted, not sent anywhere but the
+// mapped upstream" — not "erased from memory".
 //
 // On success the response has been fully written to w and the returned
 // Result carries the upstream status. On error nothing further is written to
@@ -171,7 +189,7 @@ func (f *Forwarder) Forward(ctx context.Context, w http.ResponseWriter, rec *cor
 
 	for k, v := range rec.Headers {
 		lk := strings.ToLower(k)
-		if isVendorHeader(lk) || hopByHop[lk] || lk == "host" || lk == "content-length" {
+		if isVendorHeader(lk) || hopByHop[lk] || lk == "host" || lk == "content-length" || isClientForwardingHeader(lk) {
 			continue
 		}
 		// A header the mapping injects is replaced, not merged.
@@ -255,6 +273,21 @@ func upstreamHostHeader(rec *core.RequestRecord) string {
 
 func isDefaultPort(scheme, port string) bool {
 	return (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+}
+
+// clientForwardingHeaders let a client assert its own network identity to
+// the upstream. Sent verbatim they would let sandbox code spoof the source
+// address an internal upstream's edge trusts (X-Forwarded-For is the classic
+// IP-allowlist bypass). They are stripped; the upstream sees the gateway as
+// its client, which is the truth.
+var clientForwardingHeaders = map[string]bool{
+	"x-forwarded-for": true, "x-forwarded-host": true, "x-forwarded-proto": true,
+	"x-real-ip": true, "forwarded": true, "x-original-url": true, "x-rewrite-url": true,
+	"x-forwarded-server": true, "x-forwarded-port": true,
+}
+
+func isClientForwardingHeader(lowerName string) bool {
+	return clientForwardingHeaders[lowerName]
 }
 
 func isVendorHeader(lowerName string) bool {
