@@ -35,5 +35,6 @@ go.work.sum
 /exgress
 /exgress-*
 dist/
+.demo-bin/
 .idea/
 .vscode/

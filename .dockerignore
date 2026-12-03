@@ -1,0 +1,11 @@
+.git
+.github
+.demo-bin
+.DS_Store
+dist
+docs
+examples
+templates
+*.md
+.env
+.env.*

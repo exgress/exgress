@@ -9,6 +9,8 @@ egress seam your sandbox platform already provides, inspects request payloads
 against policy **before** injecting real credentials, and records a replayable
 receipt for every decision.
 
+![exgress terminal demo: unmapped 403, over-limit 403 with corrective_action, self-corrected 200 with secret injection, and offline exgress verify](docs/demo/demo.gif)
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -33,14 +35,16 @@ sequenceDiagram
     FW-->>SB: 200 OK
 ```
 
-**Status: M3 (evidence path) complete (2026-12-03).** Deterministic verdicts,
-built-in rules, native & OPA hook dialects, OIDC/JWKS verification, credential
+**Status: v0.1 / M4 ready (2026-12-03).** Deterministic verdicts, built-in
+rules, native & OPA hook dialects, OIDC/JWKS verification, post-allow credential
 injection (env & AWS Secrets Manager), upstream forwarding with response relay,
 shadow mode, SHA-256 hash-chained receipts with Ed25519 batch signatures,
-graceful drain, `exgress verify`, and `exgress keygen` are shipped and tested
-(M1/M2 action path live-verified against Vercel Sandbox and `api.stripe.com`).
-Benchmarks and release packaging land in M4. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+graceful drain, `exgress verify`, `exgress keygen`, `exgress version`, and
+R-series Go benchmarks ([docs/benchmarks.md](docs/benchmarks.md)) are shipped
+and tested (decision and action paths live-verified against Vercel Sandbox and
+`api.stripe.com`); GoReleaser + GHCR multi-arch release workflows are configured
+and validated locally pending the `v0.1.0` tag. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md).
 
 ## Try it locally (zero cloud)
 
@@ -102,14 +106,31 @@ Copy-pasteable YAML and Rego recipes live in [docs/recipes.md](docs/recipes.md):
 - **Bring-your-own OPA policy:** Enforce multi-argument or per-agent rules in
   Rego via `evaluator_mode: opa`.
 
+## Install
+
+**Prebuilt binaries (Linux & macOS, `amd64` / `arm64`):** download from
+[GitHub Releases](https://github.com/exgress/exgress/releases) and verify
+against `checksums.txt` (or SLSA provenance; see [SECURITY.md](SECURITY.md)).
+
+**Go install:**
+
+```sh
+go install github.com/exgress/exgress/cmd/exgress@latest
+```
+
+**Container image (multi-arch `linux/amd64`, `linux/arm64`, distroless ~5 MB compressed):**
+
+```sh
+docker pull ghcr.io/exgress/exgress:latest
+```
+
 ## Deploy with Vercel Sandbox
 
 1. Configure and start the gateway on any public HTTPS host (or with Docker):
 
    ```sh
    cp exgress.example.yaml exgress.yaml   # edit: forward_url, allowed_teams, mappings, credentials
-   go build ./cmd/exgress
-   ./exgress serve -config exgress.yaml
+   exgress serve -config exgress.yaml
    ```
 
    Or with Docker:
@@ -122,17 +143,40 @@ Copy-pasteable YAML and Rego recipes live in [docs/recipes.md](docs/recipes.md):
 2. Point your Vercel Sandbox firewall at `forward_url` using the template in
    [templates/vercel/](templates/vercel/).
 
+## Benchmarks
+
+Gateway-leg latencies measured across `n = 10,000` sequential samples on
+`darwin/arm64` (Apple M1 Pro, `go1.27.4`, loopback keep-alive, excluding
+wide-area RTT, Vercel firewall hop, and real upstream API time):
+
+| Leg | p50 | p99 |
+|---|---|---|
+| OIDC verify (RS256, JWKS cached) | 34.0µs | 72.8µs |
+| Map + JSON argument extraction | 0.8µs | 3.7µs |
+| Built-in rules evaluate | <0.1µs | <0.1µs |
+| Credential resolve + upstream forward (loopback) | 56.2µs | 277.7µs |
+| Full pipeline — allow (built-in + inject + forward + signed receipt) | 151.8µs | 2.79ms\* |
+| Full pipeline — deny (built-in 403 + signed receipt) | 76.5µs | 3.04ms\* |
+| Full pipeline — allow (native hook + inject + forward + signed receipt) | 239.0µs | 2.72ms\* |
+
+\* With `receipts_sign_batch_size: 100` and `receipts_sync: batch`, every 100th
+request triggers an Ed25519 batch signature + `fsync` to disk, which lands at
+p99. See [docs/benchmarks.md](docs/benchmarks.md) for the full R1–R11 table,
+allocations, replay determinism tests, and reproduction commands.
+
 ## Supported platforms
 
 Vendor-specific identity verification and request normalization are isolated in
 `internal/adapter/<vendor>/`; everything downstream (mapping, policy,
-credentials, forwarding, receipts) is vendor-neutral.
+credentials, forwarding, receipts) is vendor-neutral. See
+[ROADMAP.md](ROADMAP.md) for upcoming adapters and milestones.
 
 | Platform | Seam | Status |
 |---|---|---|
 | **Vercel Sandbox** | Firewall `forwardURL` + per-request OIDC token | Shipped ([template](templates/vercel/)) |
 | **E2B** | Customer SOCKS5 proxy (`BYOP`) | Planned (inc 2) |
 | **Daytona** | `outboundProxyUrl` | Planned (inc 2) |
+| **Modal** | Egress sidecar | Planned (inc 2) |
 | **Docker / Kubernetes** | Generic forward / MITM proxy adapter | Planned (inc 2) |
 
 ## Security model
@@ -154,8 +198,9 @@ credentials, forwarding, receipts) is vendor-neutral.
   redirects (`3xx`) are relayed rather than followed, dot-segment paths are
   denied at the vendor boundary, and bodies over 256KB fail closed.
 
-Report suspected vulnerabilities per `SECURITY.md` (added at public launch;
-until then, email the maintainers).
+Report suspected vulnerabilities privately via GitHub Security Advisories — see
+[SECURITY.md](SECURITY.md) for disclosure timelines, scope, and artifact
+verification instructions.
 
 ## License
 

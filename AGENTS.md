@@ -8,7 +8,7 @@ Read `docs/ARCHITECTURE.md` first. It is the build contract for this codebase �
 
 `docs/egress-inc1-prd.md` is the internal requirements source (distribution rules in its header): FR numbers are commit and test references, and its milestones define what each increment must ship.
 
-Status: M1, M2, and M3 complete (2026-12-03) — the decision path, action path (credential injection, upstream forwarding, response relay), and evidence path (SHA-256 hash-chained receipts, Ed25519 batch signatures, `exgress verify`, `exgress keygen`, graceful drain) are shipped and tested; M4 (benchmarks, release packaging, public launch) is next. ARCHITECTURE.md is partly shipped contract, partly target: keep it honest in both directions as later milestones land.
+Status: M1–M4 complete (2026-12-03) — the decision path, action path (credential injection, upstream forwarding, response relay), evidence path (SHA-256 hash-chained receipts, Ed25519 batch signatures, `exgress verify`, `exgress keygen`, graceful drain), and proof/launch deliverables (R-series Go benchmarks, `exgress version`, VHS terminal demo, `ROADMAP.md`, `SECURITY.md`) are shipped and tested; GoReleaser + GHCR multi-arch release workflows are configured and validated locally pending the first release tag. ARCHITECTURE.md is the living contract: keep it honest in both directions as later increments land.
 
 ## Non-negotiable invariants
 

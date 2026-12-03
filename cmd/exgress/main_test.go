@@ -172,3 +172,29 @@ func TestKeygenAndVerifyCLI(t *testing.T) {
 		t.Fatal("tampered receipts file must fail verify")
 	}
 }
+
+func TestVersionCLI(t *testing.T) {
+	var out bytes.Buffer
+	if err := runVersion(nil, &out); err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	if !strings.HasPrefix(out.String(), "exgress ") {
+		t.Fatalf("unexpected version output: %q", out.String())
+	}
+
+	out.Reset()
+	if err := runVersion([]string{"-json"}, &out); err != nil {
+		t.Fatalf("version -json failed: %v", err)
+	}
+	var meta buildMetadata
+	if err := json.Unmarshal(out.Bytes(), &meta); err != nil {
+		t.Fatalf("version -json not valid JSON: %v", err)
+	}
+	if meta.Version == "" || meta.GoVersion == "" || meta.OS == "" || meta.Arch == "" {
+		t.Fatalf("incomplete build metadata: %+v", meta)
+	}
+
+	if err := runVersion([]string{"extra"}, &out); err == nil {
+		t.Fatal("version with positional args must fail")
+	}
+}

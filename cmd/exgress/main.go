@@ -3,6 +3,7 @@
 //	exgress serve  -config exgress.yaml            run the gateway
 //	exgress verify <receipts> -key <pubkey.pem>    verify a receipts file offline
 //	exgress keygen -private <file> -public <file>  generate an Ed25519 signing keypair
+//	exgress version                                print build version and metadata
 package main
 
 import (
@@ -18,6 +19,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +30,15 @@ import (
 	"github.com/exgress/exgress/internal/policy"
 	"github.com/exgress/exgress/internal/receipts"
 	"github.com/exgress/exgress/internal/server"
+)
+
+// Build metadata stamped via -ldflags at release time (GoReleaser / Docker).
+// When installed via `go install`, resolveBuildInfo falls back to Go's
+// embedded module version and VCS settings.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
 )
 
 func main() {
@@ -50,6 +62,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "exgress keygen: "+err.Error())
 			os.Exit(1)
 		}
+	case "version", "-version", "--version":
+		if err := runVersion(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "exgress version: "+err.Error())
+			os.Exit(1)
+		}
 	default:
 		usage(os.Stderr)
 		os.Exit(2)
@@ -58,9 +75,10 @@ func main() {
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  exgress serve  -config <file> [-listen <addr>]          run the gateway
-  exgress verify <file> -key <pubkey.pem> [options]       verify receipts offline
-  exgress keygen -private <file> -public <file> [-force]  generate an Ed25519 keypair
+  exgress serve   -config <file> [-listen <addr>]          run the gateway
+  exgress verify  <file> -key <pubkey.pem> [options]       verify receipts offline
+  exgress keygen  -private <file> -public <file> [-force]  generate an Ed25519 keypair
+  exgress version [-json]                                  print version and build metadata
 `)
 }
 
@@ -397,6 +415,68 @@ func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 		pos = append(pos, a)
 	}
 	return append(flags, pos...)
+}
+
+type buildMetadata struct {
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	Date      string `json:"date"`
+	GoVersion string `json:"go_version"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
+}
+
+func resolveBuildInfo() buildMetadata {
+	meta := buildMetadata{
+		Version:   version,
+		Commit:    commit,
+		Date:      date,
+		GoVersion: runtime.Version(),
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if meta.Version == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			meta.Version = bi.Main.Version
+		}
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if meta.Commit == "none" && s.Value != "" {
+					if len(s.Value) > 12 {
+						meta.Commit = s.Value[:12]
+					} else {
+						meta.Commit = s.Value
+					}
+				}
+			case "vcs.time":
+				if meta.Date == "unknown" && s.Value != "" {
+					meta.Date = s.Value
+				}
+			}
+		}
+	}
+	return meta
+}
+
+func runVersion(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "print version metadata as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	meta := resolveBuildInfo()
+	if *jsonOut {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(meta)
+	}
+	fmt.Fprintf(out, "exgress %s (commit %s, built %s, %s, %s/%s)\n",
+		meta.Version, meta.Commit, meta.Date, meta.GoVersion, meta.OS, meta.Arch)
+	return nil
 }
 
 func evaluatorName(cfg core.Config) string {

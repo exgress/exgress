@@ -1,0 +1,42 @@
+# Local configuration used by the VHS terminal demo (docs/demo/demo.tape).
+# Real EdDSA OIDC verification, fail-closed mapping, built-in rules, credential
+# injection, upstream forwarding, and Ed25519 batch-signed receipts — zero bypass flags.
+
+forward_url: http://127.0.0.1:18080/v1/vendors/vercel/forward
+jwks_url: http://127.0.0.1:19000/.well-known/jwks.json
+
+allowed_teams:
+  - team_demo
+
+receipts_path: /tmp/exgress-demo/receipts.jsonl
+receipts_signing_key_path: /tmp/exgress-demo/demo-signing.pem
+receipts_sign_batch_size: 3
+policy_version: demo-v1
+listen_addr: "127.0.0.1:18080"
+
+credentials:
+  static:
+    env:
+      STRIPE_SECRET_KEY: EXGRESS_STRIPE_SECRET_KEY
+
+mappings:
+  - host: localhost
+    path_prefix: /v1/refunds
+    method: POST
+    tool: stripe.create_refund
+    arguments:
+      - name: amount
+        from_body: amount
+      - name: payment_intent
+        from_body: payment_intent
+    inject_headers:
+      Authorization: Bearer ${exgress.secrets.STRIPE_SECRET_KEY}
+    upstream_scheme: http
+    upstream_port: "19001"
+    rules:
+      - name: refund.per_call_limit.tier2
+        type: numeric_max
+        argument: amount
+        max: 5000
+        reason: "Refund exceeds the $5,000 per-call limit for this agent."
+        corrective_action: "Retry with amount <= 5000.00, or route to tier-1 approval."

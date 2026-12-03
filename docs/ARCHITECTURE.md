@@ -4,7 +4,7 @@
 
 This document explains what this repository implements, what each package does, and how a request flows through the system. It is the fastest way to build a mental model of the codebase.
 
-**Status:** M1, M2, and M3 complete (2026-12-03). Shipped: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, SHA-256 hash-chained JSONL receipts with Ed25519 batch signatures, shadow mode, graceful drain, `exgress serve`, `exgress verify`, and `exgress keygen`. Not yet shipped: R-series benchmarks and release packaging (M4), Docker/K8s MITM adapter and other vendors (inc 2). This document is the contract: any change that alters what is described here must update it in the same PR.
+**Status:** M1–M4 complete (2026-12-03). Shipped and tested: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, SHA-256 hash-chained JSONL receipts with Ed25519 batch signatures, shadow mode, graceful drain, `exgress serve`, `exgress verify`, `exgress keygen`, `exgress version`, R-series benchmarks + replay determinism proofs (`internal/bench`, `docs/benchmarks.md`), reproducible VHS terminal demo (`docs/demo/`), `ROADMAP.md`, and `SECURITY.md`. GoReleaser + GHCR multi-arch release workflows are configured and validated locally (`goreleaser check` + `docker build`; live tag publish pending `v0.1.0`). Not yet shipped: Docker/K8s MITM adapter and other vendors (inc 2; see [ROADMAP.md](../ROADMAP.md)). This document is the contract: any change that alters what is described here must update it in the same PR.
 
 Keep this document updated. Any change that alters what is described here — a new package, a moved responsibility, a changed flow — must update this file in the same PR.
 
@@ -16,7 +16,7 @@ exgress is a standalone, open-source egress gateway for AI agent sandboxes. It a
 
 Three core design ideas:
 
-- **The data plane, not the decision.** exgress receives traffic, verifies vendor identity, maps requests to policy arguments, injects credentials, forwards upstream, and records receipts. The verdict itself comes from a policy evaluator over an open, versioned hook ([docs/hook-spec.md](hook-spec.md)): either exgress's built-in static rules, or an external evaluator — an [OPA](https://www.openpolicyagent.org/) server running your Rego ([template](templates/opa/)), or any service that implements the hook — selected by one configuration URL. No policy semantics beyond the deliberately basic built-in rules live in this repository.
+- **The data plane, not the decision.** exgress receives traffic, verifies vendor identity, maps requests to policy arguments, injects credentials, forwards upstream, and records receipts. The verdict itself comes from a policy evaluator over an open, versioned hook ([docs/hook-spec.md](hook-spec.md)): either exgress's built-in static rules, or an external evaluator — an [OPA](https://www.openpolicyagent.org/) server running your Rego ([template](../templates/opa/)), or any service that implements the hook — selected by one configuration URL. No policy semantics beyond the deliberately basic built-in rules live in this repository.
 - **Fail-closed everywhere.** An unmapped host/path/method, an oversized body, an unverifiable OIDC token, an evaluator timeout, an unresolvable credential placeholder — each denies the request with a receipt explaining why, never silently passes traffic. There is no fail-open mode in this repository; a deployment that cannot tolerate fail-closed uses shadow mode, which is receipt-recorded.
 - **Every decision leaves a receipt.** The receipt is the unit of evidence: chain id, monotonic sequence number, per-(session, tool) attempt counter, SHA-256 hash chain (`prev_hash` / `hash`), request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, shadow flag, latency, and upstream status. Receipts are append-only JSONL with periodic and shutdown Ed25519 batch signatures and offline verification by the same binary that writes them (`exgress verify`).
 
@@ -70,7 +70,7 @@ flowchart TB
 
 | Package | Purpose |
 |---|---|
-| `cmd/exgress` | CLI entrypoint: `exgress serve`, `exgress verify`, `exgress keygen` |
+| `cmd/exgress` | CLI entrypoint: `exgress serve`, `exgress verify`, `exgress keygen`, `exgress version` |
 | `internal/server` | HTTP transport; pipeline orchestration; response rendering |
 | `internal/adapter/vercel` | Vercel identity verification and request normalization |
 | `internal/core` | Mapping config, argument extraction, fail-closed guards, shared types |
@@ -78,10 +78,11 @@ flowchart TB
 | `internal/credentials` | `Provider` interface; static environment and AWS Secrets Manager providers; placeholder resolution |
 | `internal/forwarder` | Upstream request reconstruction, keep-alive connection pool, response relay |
 | `internal/receipts` | Append-only SHA-256 hash-chained JSONL sink, Ed25519 batch signing, restart recovery, offline verification |
+| `internal/bench` | R-series Go benchmarks (`testing.B` + `n >= 10k` percentile harness) and receipt replay determinism tests |
 | `templates/vercel` | Copy-paste `networkPolicy` JSON and integration snippets |
 | `templates/opa` | Rego policy implementing the hook verdict schema |
 | `examples/local-demo` | Zero-cloud Docker Compose quickstart (ephemeral EdDSA OIDC issuer + mock upstream) |
-| `docs/` | This document, the PRD, `hook-spec.md` (the evaluator protocol), and `recipes.md` |
+| `docs/` | This document, `hook-spec.md` (evaluator protocol), `recipes.md`, `benchmarks.md`, `demo/` (VHS tape + GIF), and internal PRD |
 
 ### CLI — cmd/exgress
 
@@ -90,6 +91,7 @@ flowchart TB
 - **`exgress serve`:** starts the gateway. Loads mapping config, credential providers, and optional Ed25519 signing key, opens (and resumes/verifies if non-empty) the receipts sink, and serves HTTP/1.1 with graceful `SIGINT`/`SIGTERM` draining. The forward URL must be public HTTPS because the Vercel firewall forwards to it, and its exact value is load-bearing — the vendor OIDC token's `aud` claim is pinned to it.
 - **`exgress verify`:** offline command. Reads a receipts file plus an Ed25519 public key PEM (`-key`), recomputes every record's canonical SHA-256 hash, checks sequence continuity and `prev_hash` chaining, verifies every Ed25519 batch signature, and fails closed on tampering, gaps, reordering, key mismatches, or unsigned trailing records (unless `-allow-unsigned-tail` is passed for a live file, or `-chain-only` is passed for unsigned hash-chain inspection). Used in CI and by auditors; no network access required.
 - **`exgress keygen`:** generates a standard PKCS#8 Ed25519 private key PEM (`0600`) and PKIX public key PEM (`0644`), compatible with `openssl genpkey -algorithm ED25519`. Supports `-if-missing` for idempotent container init steps.
+- **`exgress version`:** prints build version, git commit, build timestamp, Go toolchain version, and `GOOS/GOARCH` (supporting `-json`). Release artifacts stamp metadata via `-ldflags`; `go install` builds fall back to Go's embedded module/VCS build info.
 
 ### Server — internal/server
 
@@ -261,16 +263,16 @@ The denial body is designed for the agent's retry loop, not for a human: `code`,
 
 [](#decision-path-latency-budget)
 
-The end-to-end path adds a Vercel-leg hop this repository does not control, so legs are reported separately (R-series bench, M4); no new public latency claim is made before then. The decision path itself — OIDC verify + map + hook round-trip + evaluator — targets p50 < 8ms, p99 < 25ms with gateway and evaluator in the same region.
+The end-to-end path adds a Vercel-leg hop this repository does not control, so gateway legs are measured and reported separately in [docs/benchmarks.md](benchmarks.md) (`internal/bench`, `n = 10,000` loopback samples). The decision path itself — OIDC verify + map + hook round-trip + evaluator — targets p50 < 8ms, p99 < 25ms with gateway and evaluator in the same region; measured gateway overhead on `darwin/arm64` is 0.15–0.24ms p50 and 2.7–3.0ms p99 (with p99 dominated by the batch-100 `fsync` on Ed25519 checkpoint signing).
 
 | Leg | Budget note |
 |---|---|
-| OIDC verify | JWKS-cached; no network in steady state |
-| Map + extract | in-memory config lookup, single body parse |
-| Hook round-trip | same-region HTTPS, keep-alive; ~1–3ms |
+| OIDC verify | JWKS-cached; no network in steady state (~34µs p50) |
+| Map + extract | in-memory config lookup, single body parse (~0.8µs p50) |
+| Hook round-trip | same-region HTTPS, keep-alive; ~60µs loopback / ~1–3ms same-region |
 | Evaluator (external) | transport dominates |
 | Credential resolution | cached providers; AWS SM cold fetch amortized |
-| Upstream forward | keep-alive pool; excludes upstream's own time |
-| Receipt write | append + SHA-256 hash chain; Ed25519 signing batched off the hot path |
+| Upstream forward | keep-alive pool (~56µs p50 loopback); excludes upstream's own time |
+| Receipt write | append + SHA-256 hash chain (~24µs p50); Ed25519 batch signature + `fsync` amortized every `receipts_sign_batch_size` records |
 
-Further reading: [egress-inc1-prd.md](egress-inc1-prd.md) for requirements and milestones; [hook-spec.md](hook-spec.md) for the evaluator protocol this document references.
+Further reading: [benchmarks.md](benchmarks.md) for measured R-series percentiles and reproduction commands; [hook-spec.md](hook-spec.md) for the evaluator protocol; [ROADMAP.md](../ROADMAP.md) and [SECURITY.md](../SECURITY.md) for release scope and disclosure policy.
