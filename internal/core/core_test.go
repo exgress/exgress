@@ -159,6 +159,24 @@ func TestValidateEnforcesInvariants(t *testing.T) {
 			c.EvaluatorURL = "https://eval.example.com"
 			c.EvaluatorMode = EvaluatorModeNative
 		}, false},
+		{"signing key path and env mutually exclusive", func(c *Config) {
+			c.ReceiptsSigningKeyPath = "/etc/exgress/signing.pem"
+			c.ReceiptsSigningKeyEnv = "EXGRESS_SIGNING_KEY"
+		}, true},
+		{"negative receipts_sign_batch_size", func(c *Config) {
+			c.ReceiptsSignBatchSize = -1
+		}, true},
+		{"unknown receipts_sync", func(c *Config) {
+			c.ReceiptsSync = "never"
+		}, true},
+		{"valid receipts_sync always", func(c *Config) {
+			c.ReceiptsSync = "always"
+			c.ReceiptsSignBatchSize = 50
+			c.ShutdownTimeoutSeconds = 10
+		}, false},
+		{"negative shutdown_timeout_seconds", func(c *Config) {
+			c.ShutdownTimeoutSeconds = -5
+		}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -13,6 +13,8 @@ allowed_teams:
   - team_local_demo
 
 receipts_path: /var/lib/exgress/receipts.jsonl
+receipts_signing_key_path: /var/lib/exgress/demo-signing.pem
+receipts_sign_batch_size: 3
 policy_version: local-demo-1
 listen_addr: ":8080"
 

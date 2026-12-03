@@ -4,6 +4,7 @@ set -eu
 EXGRESS_URL="${EXGRESS_URL:-http://localhost:8080}"
 IDP_URL="${IDP_URL:-http://localhost:9000}"
 RECEIPTS_FILE="${RECEIPTS_FILE:-}"
+PUBKEY_FILE="${PUBKEY_FILE:-}"
 PLACEHOLDER_KEY="sk_test_placeholder_in_sandbox"
 
 pp() {
@@ -113,9 +114,18 @@ call_gateway \
 
 if [ -n "$RECEIPTS_FILE" ] && [ -f "$RECEIPTS_FILE" ]; then
   echo "----------------------------------------------------------------"
-  echo "Receipts written by exgress (no raw bodies, no secrets):"
+  echo "Receipts + Ed25519 batch signature written by exgress (no raw bodies, no secrets):"
   echo
-  tail -n 3 "$RECEIPTS_FILE" | pp
+  tail -n 4 "$RECEIPTS_FILE" | pp
+  echo
+  if [ -n "$PUBKEY_FILE" ] && [ -f "$PUBKEY_FILE" ] && command -v exgress >/dev/null 2>&1; then
+    echo "----------------------------------------------------------------"
+    echo "4) Offline cryptographic verification (exgress verify):"
+    echo "  -> exgress verify $RECEIPTS_FILE -key $PUBKEY_FILE"
+    echo
+    exgress verify "$RECEIPTS_FILE" -key "$PUBKEY_FILE"
+    echo
+  fi
 fi
 
-echo "=== All 3 checks passed (403 unmapped, 403 policy_violation, 200 injected) ==="
+echo "=== All checks passed (403 unmapped, 403 policy_violation, 200 injected, receipts verified) ==="

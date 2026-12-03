@@ -29,7 +29,26 @@ type Config struct {
 	// "exgress/policy/verdict" for POST /v1/data/exgress/policy/verdict.
 	EvaluatorOPAPath string `yaml:"evaluator_opa_path"`
 
-	ReceiptsPath  string `yaml:"receipts_path"`
+	ReceiptsPath string `yaml:"receipts_path"`
+	// ReceiptsSigningKeyPath points to an Ed25519 PKCS#8 private key PEM file
+	// used to sign receipt batch checkpoints. Mutually exclusive with
+	// ReceiptsSigningKeyEnv. Leave both empty to hash-chain without signatures.
+	ReceiptsSigningKeyPath string `yaml:"receipts_signing_key_path"`
+	// ReceiptsSigningKeyEnv names an environment variable holding an Ed25519
+	// PKCS#8 private key (raw PEM or base64-encoded PEM).
+	ReceiptsSigningKeyEnv string `yaml:"receipts_signing_key_env"`
+	// ReceiptsSignBatchSize is the number of receipts per Ed25519 batch
+	// signature checkpoint (default 100). A final batch signature is also
+	// written on graceful shutdown.
+	ReceiptsSignBatchSize int `yaml:"receipts_sign_batch_size"`
+	// ReceiptsSync controls fsync policy: "batch" (default, fsync on batch
+	// signature and Flush/Close) or "always" (fsync on every receipt append).
+	ReceiptsSync string `yaml:"receipts_sync"`
+	// ShutdownTimeoutSeconds bounds how long graceful drain waits for
+	// in-flight requests before flushing the final receipt signature and
+	// exiting (default 15).
+	ShutdownTimeoutSeconds int `yaml:"shutdown_timeout_seconds"`
+
 	PolicyVersion string `yaml:"policy_version"` // label stamped into decisions
 	Shadow        bool   `yaml:"shadow"`
 
@@ -44,10 +63,13 @@ type Config struct {
 // DefaultConfig is the starting point a config file overrides.
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr:         ":8080",
-		EvaluatorTimeoutMS: 250,
-		ReceiptsPath:       "receipts.jsonl",
-		PolicyVersion:      "builtin",
+		ListenAddr:             ":8080",
+		EvaluatorTimeoutMS:     250,
+		ReceiptsPath:           "receipts.jsonl",
+		ReceiptsSignBatchSize:  100,
+		ReceiptsSync:           "batch",
+		ShutdownTimeoutSeconds: 15,
+		PolicyVersion:          "builtin",
 	}
 }
 
@@ -136,6 +158,20 @@ func (c Config) Validate() error {
 	}
 	if c.EvaluatorTimeoutMS <= 0 {
 		return fmt.Errorf("evaluator_timeout_ms must be positive")
+	}
+	if c.ReceiptsSigningKeyPath != "" && c.ReceiptsSigningKeyEnv != "" {
+		return fmt.Errorf("receipts_signing_key_path and receipts_signing_key_env are mutually exclusive; set at most one")
+	}
+	if c.ReceiptsSignBatchSize < 0 {
+		return fmt.Errorf("receipts_sign_batch_size must not be negative")
+	}
+	switch c.ReceiptsSync {
+	case "", "batch", "always":
+	default:
+		return fmt.Errorf("receipts_sync must be \"batch\" or \"always\", got %q", c.ReceiptsSync)
+	}
+	if c.ShutdownTimeoutSeconds < 0 {
+		return fmt.Errorf("shutdown_timeout_seconds must not be negative")
 	}
 	switch c.EvaluatorMode {
 	case "":

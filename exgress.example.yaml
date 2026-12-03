@@ -16,9 +16,16 @@ jwks_url: https://vercel.com/.well-known/jwks.json
 allowed_teams:
   - team_your_team_id
 
-# Receipts: every decision — allow, deny, or shadow — is appended here.
-# No raw bodies, no secrets, ever.
+# Receipts: every decision — allow, deny, or shadow — is appended here as a
+# SHA-256 hash-chained JSONL record. No raw bodies, no secrets, ever.
 receipts_path: /var/lib/exgress/receipts.jsonl
+# Optional Ed25519 batch signing (generate with `exgress keygen` or openssl).
+# Set at most one of receipts_signing_key_path or receipts_signing_key_env.
+# receipts_signing_key_path: /etc/exgress/signing.pem
+# receipts_signing_key_env: EXGRESS_RECEIPTS_SIGNING_KEY
+# receipts_sign_batch_size: 100   # sign a checkpoint every N receipts and on shutdown
+# receipts_sync: batch            # batch (default) | always
+# shutdown_timeout_seconds: 15    # graceful drain window before final signature flush
 policy_version: exgress-example-1
 
 # Leave evaluator_url empty for standalone mode (built-in rules only).

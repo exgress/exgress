@@ -33,19 +33,22 @@ sequenceDiagram
     FW-->>SB: 200 OK
 ```
 
-**Status: M2 (action path), live-verified (2026-12-03).** Deterministic verdicts,
+**Status: M3 (evidence path) complete (2026-12-03).** Deterministic verdicts,
 built-in rules, native & OPA hook dialects, OIDC/JWKS verification, credential
 injection (env & AWS Secrets Manager), upstream forwarding with response relay,
-shadow mode, and JSONL receipts are shipped and live-verified against Vercel
-Sandbox and `api.stripe.com`. Hash-chained Ed25519-signed receipts and
-`exgress verify` land in M3. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+shadow mode, SHA-256 hash-chained receipts with Ed25519 batch signatures,
+graceful drain, `exgress verify`, and `exgress keygen` are shipped and tested
+(M1/M2 action path live-verified against Vercel Sandbox and `api.stripe.com`).
+Benchmarks and release packaging land in M4. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Try it locally (zero cloud)
 
 Run the full pipeline locally with Docker — no cloud account, no public tunnel,
-and no live API keys required. The local demo includes a real ephemeral EdDSA
-OIDC issuer and a mock Stripe upstream so `exgress` executes its exact
-production verification and injection code paths with zero bypass flags:
+and no live API keys required. The local demo includes an ephemeral EdDSA OIDC
+issuer, an ephemeral Ed25519 receipt signing keypair, and a mock Stripe
+upstream so `exgress` executes its exact production verification, injection,
+signing, and offline `exgress verify` paths with zero bypass flags:
 
 ```sh
 cd examples/local-demo
@@ -53,12 +56,13 @@ docker compose up --build --abort-on-container-exit --exit-code-from demo
 ```
 
 You will see three requests hit `exgress` with a sandbox placeholder key
-(`sk_test_placeholder_in_sandbox`), followed by the JSONL receipts written to
-disk:
+(`sk_test_placeholder_in_sandbox`), followed by the signed JSONL receipts and
+offline cryptographic verification:
 
 1. **Unmapped endpoint on an allowlisted host** (`POST /v1/payouts`) → **`403 unmapped`**
 2. **Over-limit refund** (`POST /v1/refunds`, `$12,000`) → **`403 policy_violation`** with `corrective_action`
 3. **Self-corrected retry** (`POST /v1/refunds`, `$4,500`) → **`200 OK`** from mock Stripe confirming the placeholder was stripped and the real key was injected
+4. **Offline audit verification** → `exgress verify` validates the SHA-256 hash chain and Ed25519 batch signature using only the public key
 
 See [examples/local-demo/README.md](examples/local-demo/README.md) to run custom
 `curl` calls interactively, and `docker compose down -v` to clean up.
@@ -80,9 +84,11 @@ See [examples/local-demo/README.md](examples/local-demo/README.md) to run custom
   own Rego (`evaluator_mode: opa`, [template](templates/opa/)), or point
   `evaluator_url` at any service implementing the open
   [hook protocol](docs/hook-spec.md).
-- **Every decision leaves a receipt.** Append-only JSONL recording identity,
-  request digest, extracted arguments, verdict, fired rule, latency, and
-  upstream status — never raw bodies, never secrets.
+- **Every decision leaves a verifiable receipt.** Append-only, SHA-256
+  hash-chained JSONL with Ed25519 batch checkpoint signatures and offline
+  `exgress verify` — recording identity, request digest, extracted arguments,
+  verdict, fired rule, latency, and upstream status; never raw bodies, never
+  secrets.
 
 ## Recipes
 

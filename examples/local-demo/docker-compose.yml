@@ -4,9 +4,10 @@
 #   docker compose up --build --abort-on-container-exit --exit-code-from demo
 #
 # Runs the real exgress gateway (real EdDSA OIDC verification, fail-closed
-# mapping, built-in rules, credential injection, upstream forwarding, JSONL
-# receipts) against local mock-idp and mock-stripe containers — no cloud
-# account or live API keys required.
+# mapping, built-in rules, credential injection, upstream forwarding, SHA-256
+# hash-chained receipts with Ed25519 batch signatures, and offline
+# `exgress verify`) against local mock-idp and mock-stripe containers — no
+# cloud account or live API keys required.
 
 services:
   mock-idp:
@@ -17,8 +18,16 @@ services:
       - "--addr=:9000"
       - "--aud=http://exgress:8080/v1/vendors/vercel/forward"
       - "--team=team_local_demo"
+      - "--receipt-key-dir=/var/lib/exgress"
     ports:
       - "9000:9000"
+    volumes:
+      - demo-receipts:/var/lib/exgress
+    healthcheck:
+      test: ["CMD", "/mock-services", "--mode=check", "--url=http://127.0.0.1:9000/healthz"]
+      interval: 500ms
+      timeout: 2s
+      retries: 20
 
   mock-stripe:
     build:
@@ -33,8 +42,10 @@ services:
     build:
       context: ../..
     depends_on:
-      - mock-idp
-      - mock-stripe
+      mock-idp:
+        condition: service_healthy
+      mock-stripe:
+        condition: service_started
     ports:
       - "8080:8080"
     environment:
@@ -50,16 +61,20 @@ services:
 
   demo:
     build:
-      context: .
-      dockerfile: Dockerfile.demo
+      context: ../..
+      dockerfile: examples/local-demo/Dockerfile.demo
     depends_on:
-      - mock-idp
-      - mock-stripe
-      - exgress
+      mock-idp:
+        condition: service_healthy
+      mock-stripe:
+        condition: service_started
+      exgress:
+        condition: service_started
     environment:
       EXGRESS_URL: http://exgress:8080
       IDP_URL: http://mock-idp:9000
       RECEIPTS_FILE: /var/lib/exgress/receipts.jsonl
+      PUBKEY_FILE: /var/lib/exgress/demo-signing.pub.pem
     volumes:
       - demo-receipts:/var/lib/exgress:ro
 

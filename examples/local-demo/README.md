@@ -20,25 +20,29 @@ docker compose down -v
 
 Nothing is mocked inside `exgress` itself — there are no demo bypass flags:
 
-- **`mock-idp`** generates an ephemeral Ed25519 keypair, serves
-  `/.well-known/jwks.json`, and mints real signed `EdDSA` OIDC tokens carrying
-  the exact claims (`aud`, `team_id`, `project_id`, `sandbox_id`) that
-  `exgress` verifies in production.
+- **`mock-idp`** generates an ephemeral Ed25519 OIDC keypair (serving
+  `/.well-known/jwks.json` and minting real signed `EdDSA` OIDC tokens carrying
+  the `aud`, `team_id`, `project_id`, and `sandbox_id` claims `exgress`
+  verifies in production) and creates an ephemeral Ed25519 receipt-signing
+  keypair in the shared volume if one is not already present (no private keys
+  checked into git).
 - **`exgress`** runs the real hardened distroless image with
-  [`exgress.yaml`](exgress.yaml) and holds the real demo secret
-  (`EXGRESS_STRIPE_SECRET_KEY=sk_live_demo_real_key_never_in_sandbox`).
+  [`exgress.yaml`](exgress.yaml), holds the real demo secret
+  (`EXGRESS_STRIPE_SECRET_KEY=sk_live_demo_real_key_never_in_sandbox`), and
+  signs receipt batches with Ed25519 (`receipts_sign_batch_size: 3`).
 - **`mock-stripe`** mimics `api.stripe.com`: it rejects the sandbox's
   placeholder key (`sk_test_placeholder_in_sandbox`) with `401` and only
   returns `200` when `exgress` strips the placeholder and injects the real key.
-- **`demo`** runs [`demo.sh`](demo.sh) and sends three requests:
+- **`demo`** runs [`demo.sh`](demo.sh) and sends three requests, then verifies
+  the signed receipt chain offline:
   1. `POST /v1/payouts` on the allowlisted host → **`403 unmapped`**
      (prompt-injection abuse of an unmapped endpoint on an allowed host).
   2. `POST /v1/refunds` for `$12,000` → **`403 policy_violation`** with a
      structured `corrective_action` telling the agent the `$5,000` cap.
   3. `POST /v1/refunds` for `$4,500` → **`200 OK`** from `mock-stripe`,
-     confirming the real credential was injected only after the allow verdict,
-     followed by the three JSONL receipts written to disk (zero raw bodies,
-     zero secrets).
+     confirming the real credential was injected only after the allow verdict.
+  4. `exgress verify` validates the SHA-256 hash chain and Ed25519 batch
+     signature offline using only the public key.
 
 ## Experiment interactively
 

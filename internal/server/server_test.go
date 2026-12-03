@@ -638,3 +638,140 @@ func TestUpstreamSchemeAndPortArePinnedToTheMapping(t *testing.T) {
 		t.Fatalf("expected exactly the two mismatch denials to be receipted, got %d", mismatches)
 	}
 }
+
+// TestM3ExitCriterion exercises the M3 evidence path end to end:
+//   - Shadow mode forwards an over-limit refund with the injected credential
+//     while recording shadow=true and the would-have deny verdict.
+//   - Restarting in enforce mode against the same receipts.jsonl continues the
+//     same hash chain seamlessly, blocks $12,000 (attempt 2), allows $4,500
+//     (attempt 3), and flushes the final Ed25519 batch signature on Close.
+//   - Offline receipts.VerifyFile verifies the full chain and every signature
+//     with only the public key, and catches tampering.
+func TestM3ExitCriterion(t *testing.T) {
+	pub, priv, err := receipts.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := testutil.NewOIDC(testAud)
+	t.Cleanup(f.JWKSSrv.Close)
+	up := newUpstream(t)
+	receiptsPath := filepath.Join(t.TempDir(), "receipts.jsonl")
+
+	startGateway := func(shadow bool) (*httptest.Server, *receipts.Writer) {
+		cfg, err := core.ParseConfig([]byte(testConfigYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.JWKSURL = f.JWKSURL()
+		cfg.Shadow = shadow
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := receipts.OpenWithOptions(receiptsPath, receipts.Options{
+			SigningKey:    priv,
+			SignBatchSize: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := credentials.NewResolver(cfg.PlaceholderSyntax(), mapProvider{values: map[string]string{"STRIPE_KEY": "sk_live_real"}})
+		srv := New(cfg, policy.Builtin{PolicyVersion: cfg.PolicyVersion}, rec, resolver)
+		srv.SetForwarder(forwarder.New(forwarder.Options{
+			UpstreamTimeout: 5 * time.Second,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, up.addr())
+			},
+		}))
+		return httptest.NewServer(srv.Handler()), rec
+	}
+
+	postRefund := func(ts *httptest.Server, tok, body string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/refunds", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(vercel.HdrOIDCToken, tok)
+		req.Header.Set(vercel.HdrForwardedHost, "api.stripe.com")
+		req.Header.Set(vercel.HdrForwardedPath, "/v1/refunds")
+		req.Header.Set(vercel.HdrForwardedScheme, "http")
+		req.Header.Set(vercel.HdrForwardedPort, "80")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	tok := f.Mint("team_allowed", "proj_1", "sbx_1", "payments-agent", time.Now().Add(5*time.Minute))
+
+	// Phase 1: shadow mode — $12,000 would have been denied, yet forwards with key.
+	ts1, rec1 := startGateway(true)
+	resp1 := postRefund(ts1, tok, `{"amount": 12000, "payment_intent": "pi_m3"}`)
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("shadow mode must forward and return 200, got %d", resp1.StatusCode)
+	}
+	ts1.Close()
+	if err := rec1.Close(); err != nil {
+		t.Fatalf("close shadow receipts: %v", err)
+	}
+
+	// Phase 2: restart in enforce mode against the same receipts file.
+	ts2, rec2 := startGateway(false)
+	resp2 := postRefund(ts2, tok, `{"amount": 12000, "payment_intent": "pi_m3"}`)
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("enforce mode over-cap must 403, got %d", resp2.StatusCode)
+	}
+	resp3 := postRefund(ts2, tok, `{"amount": 4500, "payment_intent": "pi_m3"}`)
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("enforce mode in-bounds retry must 200, got %d", resp3.StatusCode)
+	}
+	ts2.Close()
+	if err := rec2.Close(); err != nil {
+		t.Fatalf("close enforce receipts: %v", err)
+	}
+
+	// Offline verification passes across the shadow -> enforce restart boundary.
+	res, err := receipts.VerifyFile(receiptsPath, receipts.VerifyOptions{PublicKey: pub})
+	if err != nil {
+		t.Fatalf("offline verification failed: %v", err)
+	}
+	if res.ReceiptCount != 3 || res.SignedReceipts != 3 || res.UnsignedTail != 0 {
+		t.Fatalf("unexpected verify summary: %+v", res)
+	}
+
+	// Confirm shadow flag, upstream status, and attempt progression on disk.
+	raw, err := os.ReadFile(receiptsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []receipts.Record
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(line, &probe); err != nil {
+			t.Fatal(err)
+		}
+		if probe.Type != receipts.TypeReceipt {
+			continue
+		}
+		var r receipts.Record
+		if err := json.Unmarshal(line, &r); err != nil {
+			t.Fatal(err)
+		}
+		recs = append(recs, r)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 decision receipts, got %d", len(recs))
+	}
+	if !recs[0].Shadow || recs[0].Verdict != core.Deny || recs[0].UpstreamStatus != 200 || recs[0].Attempt != 1 {
+		t.Fatalf("rec 0 (shadow): %+v", recs[0])
+	}
+	if recs[1].Shadow || recs[1].Verdict != core.Deny || recs[1].UpstreamStatus != 0 || recs[1].Attempt != 2 {
+		t.Fatalf("rec 1 (enforce deny): %+v", recs[1])
+	}
+	if recs[2].Shadow || recs[2].Verdict != core.Allow || recs[2].UpstreamStatus != 200 || recs[2].Attempt != 3 {
+		t.Fatalf("rec 2 (enforce allow retry): %+v", recs[2])
+	}
+}

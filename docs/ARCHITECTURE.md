@@ -4,7 +4,7 @@
 
 This document explains what this repository implements, what each package does, and how a request flows through the system. It is the fastest way to build a mental model of the codebase.
 
-**Status:** M1 and M2 complete (2026-11-30). Shipped: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, JSONL receipts, shadow mode, `exgress serve`. Not yet shipped: hash-chained Ed25519-signed receipts and `exgress verify` (M3), Docker/K8s MITM adapter and other vendors (inc 2). This document is the contract: any change that alters what is described here must update it in the same PR.
+**Status:** M1, M2, and M3 complete (2026-12-03). Shipped: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, SHA-256 hash-chained JSONL receipts with Ed25519 batch signatures, shadow mode, graceful drain, `exgress serve`, `exgress verify`, and `exgress keygen`. Not yet shipped: R-series benchmarks and release packaging (M4), Docker/K8s MITM adapter and other vendors (inc 2). This document is the contract: any change that alters what is described here must update it in the same PR.
 
 Keep this document updated. Any change that alters what is described here — a new package, a moved responsibility, a changed flow — must update this file in the same PR.
 
@@ -18,7 +18,7 @@ Three core design ideas:
 
 - **The data plane, not the decision.** exgress receives traffic, verifies vendor identity, maps requests to policy arguments, injects credentials, forwards upstream, and records receipts. The verdict itself comes from a policy evaluator over an open, versioned hook ([docs/hook-spec.md](hook-spec.md)): either exgress's built-in static rules, or an external evaluator — an [OPA](https://www.openpolicyagent.org/) server running your Rego ([template](templates/opa/)), or any service that implements the hook — selected by one configuration URL. No policy semantics beyond the deliberately basic built-in rules live in this repository.
 - **Fail-closed everywhere.** An unmapped host/path/method, an oversized body, an unverifiable OIDC token, an evaluator timeout, an unresolvable credential placeholder — each denies the request with a receipt explaining why, never silently passes traffic. There is no fail-open mode in this repository; a deployment that cannot tolerate fail-closed uses shadow mode, which is receipt-recorded.
-- **Every decision leaves a receipt.** The receipt is the unit of evidence: request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, latency. Receipts are append-only JSONL; M3 adds record-to-record hash chaining, Ed25519 batch signatures, and offline verification by the same binary that writes them.
+- **Every decision leaves a receipt.** The receipt is the unit of evidence: chain id, monotonic sequence number, per-(session, tool) attempt counter, SHA-256 hash chain (`prev_hash` / `hash`), request digest, extracted arguments, verdict, fired rule, policy version and snapshot id, agent identity, shadow flag, latency, and upstream status. Receipts are append-only JSONL with periodic and shutdown Ed25519 batch signatures and offline verification by the same binary that writes them (`exgress verify`).
 
 Vendor extensibility is architectural, not incidental: the vercel adapter is the first implementation of a boundary (identity verification + request normalization) that later adapters — E2B (SOCKS5), Daytona (`outboundProxyUrl`), Docker/K8s (generic MITM) — implement without touching the core pipeline. Increment-2 adapters are new packages under `internal/adapter/`, not changes to the core.
 
@@ -70,14 +70,14 @@ flowchart TB
 
 | Package | Purpose |
 |---|---|
-| `cmd/exgress` | CLI entrypoint: `exgress serve`, `exgress verify` |
+| `cmd/exgress` | CLI entrypoint: `exgress serve`, `exgress verify`, `exgress keygen` |
 | `internal/server` | HTTP transport; pipeline orchestration; response rendering |
 | `internal/adapter/vercel` | Vercel identity verification and request normalization |
 | `internal/core` | Mapping config, argument extraction, fail-closed guards, shared types |
 | `internal/policy` | Hook client (spec v0.1, native + OPA dialects) + built-in static-rules evaluator |
 | `internal/credentials` | `Provider` interface; static environment and AWS Secrets Manager providers; placeholder resolution |
 | `internal/forwarder` | Upstream request reconstruction, keep-alive connection pool, response relay |
-| `internal/receipts` | Append-only JSONL sink; M3 adds hash chain, Ed25519 batch signing, offline verification |
+| `internal/receipts` | Append-only SHA-256 hash-chained JSONL sink, Ed25519 batch signing, restart recovery, offline verification |
 | `templates/vercel` | Copy-paste `networkPolicy` JSON and integration snippets |
 | `templates/opa` | Rego policy implementing the hook verdict schema |
 | `examples/local-demo` | Zero-cloud Docker Compose quickstart (ephemeral EdDSA OIDC issuer + mock upstream) |
@@ -87,8 +87,9 @@ flowchart TB
 
 [](#cli)
 
-- **`exgress serve`:** starts the gateway. Loads mapping config and credential providers, opens the receipts sink, and serves HTTP/1.1. The forward URL must be public HTTPS because the Vercel firewall forwards to it, and its exact value is load-bearing — the vendor OIDC token's `aud` claim is pinned to it.
-- **`exgress verify`:** offline command (M3). Reads a receipts file plus a public key, recomputes the hash chain, checks Ed25519 batch signatures, and reports gaps. Used in CI and by customers' auditors; no network access required.
+- **`exgress serve`:** starts the gateway. Loads mapping config, credential providers, and optional Ed25519 signing key, opens (and resumes/verifies if non-empty) the receipts sink, and serves HTTP/1.1 with graceful `SIGINT`/`SIGTERM` draining. The forward URL must be public HTTPS because the Vercel firewall forwards to it, and its exact value is load-bearing — the vendor OIDC token's `aud` claim is pinned to it.
+- **`exgress verify`:** offline command. Reads a receipts file plus an Ed25519 public key PEM (`-key`), recomputes every record's canonical SHA-256 hash, checks sequence continuity and `prev_hash` chaining, verifies every Ed25519 batch signature, and fails closed on tampering, gaps, reordering, key mismatches, or unsigned trailing records (unless `-allow-unsigned-tail` is passed for a live file, or `-chain-only` is passed for unsigned hash-chain inspection). Used in CI and by auditors; no network access required.
+- **`exgress keygen`:** generates a standard PKCS#8 Ed25519 private key PEM (`0600`) and PKIX public key PEM (`0644`), compatible with `openssl genpkey -algorithm ED25519`. Supports `-if-missing` for idempotent container init steps.
 
 ### Server — internal/server
 
@@ -147,8 +148,10 @@ flowchart TB
 
 [](#receipts)
 
-- **Schema:** request digest (SHA-256 over method/host/path/query/body), extracted arguments, verdict, fired rule, `policy_version` + `snapshot_id`, identity (vendor, team, project, sandbox), shadow flag, decision latency, receipt id, and — for forwarded requests — the upstream status code. No raw bodies, no secrets — by construction, not by redaction. Chain ids and attempt counters arrive with M3, alongside the hash chain.
-- **Chain:** append-only JSONL; M3 adds a per-record SHA-256 of the previous record's canonical bytes, Ed25519 batch signatures every N records and at shutdown, and the `exgress verify` command.
+- **Schema:** strictly additive JSONL lines tagged with `"type": "receipt"` or `"type": "signature"`. Each decision receipt carries `chain_id`, monotonic `seq` (1-based), per-`(session, tool)` `attempt` counter, `prev_hash` (`GenesisHash` for `seq == 1`, prior record's `hash` thereafter), canonical SHA-256 `hash`, request digest (SHA-256 over method/host/path/query/body), extracted arguments, verdict, fired rule, `policy_version` + `snapshot_id`, identity (vendor, team, project, sandbox), shadow flag, decision latency, receipt id, and — for forwarded requests — `upstream_status`. No raw bodies, no secrets — by construction, not by redaction.
+- **Canonical hashing:** each record's `hash` is `SHA-256("exgress.receipt.v1\n" || canonicalJSON(record without "hash"))`, parsed strictly with duplicate-key rejection and `json.Number` preservation so writer and offline verifier hash identical bytes across any arguments or future additive fields.
+- **Ed25519 batch signing:** when `receipts_signing_key_path` or `receipts_signing_key_env` is configured, a `"type": "signature"` checkpoint record is appended every `receipts_sign_batch_size` records (default 100) and on `Flush`/`Close`. The signature covers a domain-separated canonical tuple `(chain_id, batch_seq, from_seq, to_seq, record_count, first_hash, last_hash, signed_at, key_id, algorithm)` and fsyncs the file (`receipts_sync: batch` default, or `always` for per-record fsync). The writer keeps a private copy of the signing key and zeroes it on `Close`.
+- **Restart recovery:** opening an existing non-empty receipts file scans and verifies the existing chain (and existing signatures against the configured signing key), then resumes `chain_id`, `seq`, `prev_hash`, `batch_seq`, `attempt` counters, and any ungraceful-crash unsigned tail. A corrupted file or a mismatched signing key fails startup rather than appending onto a broken audit log.
 
 ### Templates — templates/vercel
 
@@ -163,7 +166,7 @@ flowchart TB
 | Store | Owner package | What lives there |
 |---|---|---|
 | Mapping/policy config (YAML file) | `internal/core`, `internal/policy` | Host/path/method → tool mappings, argument pointers, built-in rules, injected-header templates |
-| Receipts JSONL (append-only file, rotated) | `internal/receipts` | Every decision record (M3: + batch Ed25519 signatures) |
+| Receipts JSONL (append-only file, rotated) | `internal/receipts` | Every hash-chained decision record + Ed25519 batch checkpoint signatures |
 | JWKS cache (in-memory, TTL) | `internal/adapter/vercel` | Vercel OIDC signing keys |
 | Credentials (in-memory only) | `internal/credentials` | Resolved secrets, zero-disk by construction |
 | Upstream connection pool (in-memory) | `internal/forwarder` | Keep-alive conns to upstream APIs |
@@ -245,7 +248,14 @@ The denial body is designed for the agent's retry loop, not for a human: `code`,
 - **Purpose:** the monitor-mode diagnostic. A team deploys exgress in shadow mode, runs real agent traffic, and reads exactly which calls the policy would have blocked and why — before enforcement can block anything.
 - **No silent upgrade:** switching shadow → enforce is a config change with a startup log line; the receipts file records the mode per decision, so the shadow period is itself auditable evidence.
 
-- **Startup:** load and validate the mapping config (unknown keys are hard errors — fail-closed applies to configuration too); build credential providers (the static provider reads its environment variables now and fails startup if one is unset); open the receipts sink (a receipts failure is a startup failure, not a warning); fetch and cache the Vercel JWKS lazily on first use, with refresh on unknown `kid` and every five minutes; serve. No traffic is accepted without a verified identity and a receipts sink.
+- **Startup:** load and validate the mapping config (unknown keys are hard errors — fail-closed applies to configuration too); build credential providers (the static provider reads its environment variables now and fails startup if one is unset); load the optional Ed25519 signing key; open the receipts sink (verifying and resuming any existing non-empty chain — a receipts or key failure is a startup failure, not a warning); fetch and cache the Vercel JWKS lazily on first use, with refresh on unknown `kid` and every five minutes; serve. No traffic is accepted without a verified identity and a receipts sink.
+
+### Graceful shutdown and drain semantics
+
+[](#graceful-shutdown-and-drain-semantics)
+
+- **Graceful stop (`SIGINT` / `SIGTERM`):** `exgress serve` stops accepting new connections and calls `http.Server.Shutdown` with a `shutdown_timeout_seconds` budget (default `15s`). In-flight requests complete evaluation, upstream forwarding/relay, and receipt append inside that window. Once handlers return, `receipts.Writer.Close` signs any pending unsigned receipts in a final Ed25519 batch checkpoint, calls `fsync`, zeroes its copy of the signing key, and closes the file; credential providers then run `Release()` to zero cached secrets.
+- **Ungraceful crash (`SIGKILL` / power loss):** at most `receipts_sign_batch_size - 1` trailing receipts may remain unsigned on disk (and under `receipts_sync: batch`, the tail since the last batch fsync depends on OS page-cache durability; operators requiring per-decision durability set `receipts_sync: always`). Offline `exgress verify` flags any unsigned tail explicitly unless `-allow-unsigned-tail` is passed, and restarting `exgress` against the same file recovers the tail and signs it in the next batch checkpoint.
 
 ## Decision-path latency budget
 
@@ -261,6 +271,6 @@ The end-to-end path adds a Vercel-leg hop this repository does not control, so l
 | Evaluator (external) | transport dominates |
 | Credential resolution | cached providers; AWS SM cold fetch amortized |
 | Upstream forward | keep-alive pool; excludes upstream's own time |
-| Receipt write | append; signing batched (M3), off the hot path |
+| Receipt write | append + SHA-256 hash chain; Ed25519 signing batched off the hot path |
 
 Further reading: [egress-inc1-prd.md](egress-inc1-prd.md) for requirements and milestones; [hook-spec.md](hook-spec.md) for the evaluator protocol this document references.
