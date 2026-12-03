@@ -1,0 +1,67 @@
+# Zero-cloud local quickstart for exgress.
+#
+#   cd examples/local-demo
+#   docker compose up --build --abort-on-container-exit --exit-code-from demo
+#
+# Runs the real exgress gateway (real EdDSA OIDC verification, fail-closed
+# mapping, built-in rules, credential injection, upstream forwarding, JSONL
+# receipts) against local mock-idp and mock-stripe containers — no cloud
+# account or live API keys required.
+
+services:
+  mock-idp:
+    build:
+      context: ./mock-services
+    command:
+      - "--mode=idp"
+      - "--addr=:9000"
+      - "--aud=http://exgress:8080/v1/vendors/vercel/forward"
+      - "--team=team_local_demo"
+    ports:
+      - "9000:9000"
+
+  mock-stripe:
+    build:
+      context: ./mock-services
+    command:
+      - "--mode=upstream"
+      - "--addr=:9001"
+    environment:
+      EXPECTED_API_KEY: sk_live_demo_real_key_never_in_sandbox
+
+  exgress:
+    build:
+      context: ../..
+    depends_on:
+      - mock-idp
+      - mock-stripe
+    ports:
+      - "8080:8080"
+    environment:
+      EXGRESS_STRIPE_SECRET_KEY: sk_live_demo_real_key_never_in_sandbox
+    volumes:
+      - ./exgress.yaml:/etc/exgress/config.yaml:ro
+      - demo-receipts:/var/lib/exgress
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile.demo
+    depends_on:
+      - mock-idp
+      - mock-stripe
+      - exgress
+    environment:
+      EXGRESS_URL: http://exgress:8080
+      IDP_URL: http://mock-idp:9000
+      RECEIPTS_FILE: /var/lib/exgress/receipts.jsonl
+    volumes:
+      - demo-receipts:/var/lib/exgress:ro
+
+volumes:
+  demo-receipts:

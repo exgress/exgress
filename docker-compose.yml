@@ -1,15 +1,18 @@
 # One-command local run of the exgress gateway.
 #
 #   cp exgress.example.yaml config.yaml   # edit: forward_url, jwks_url, teams
-#   docker compose up
+#   EXGRESS_STRIPE_SECRET_KEY=sk_... docker compose up
 #
 # Receipts persist in the ./data volume; the config file is read-only inside
-# the container.
+# the container. List any credential environment variables referenced by your
+# config's credentials.static.env block under environment below.
 services:
   exgress:
     build: .
     ports:
       - "8080:8080"
+    environment:
+      - EXGRESS_STRIPE_SECRET_KEY
     volumes:
       - ./config.yaml:/etc/exgress/config.yaml:ro
       - ./data:/var/lib/exgress

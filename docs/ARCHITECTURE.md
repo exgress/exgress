@@ -80,7 +80,8 @@ flowchart TB
 | `internal/receipts` | Append-only JSONL sink; M3 adds hash chain, Ed25519 batch signing, offline verification |
 | `templates/vercel` | Copy-paste `networkPolicy` JSON and integration snippets |
 | `templates/opa` | Rego policy implementing the hook verdict schema |
-| `docs/` | This document, the PRD, and `hook-spec.md` (the evaluator protocol) |
+| `examples/local-demo` | Zero-cloud Docker Compose quickstart (ephemeral EdDSA OIDC issuer + mock upstream) |
+| `docs/` | This document, the PRD, `hook-spec.md` (the evaluator protocol), and `recipes.md` |
 
 ### CLI — cmd/exgress
 

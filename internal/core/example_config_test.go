@@ -39,3 +39,19 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatal("example still uses the retired open-form placeholder syntax")
 	}
 }
+
+// TestLocalDemoConfigLoads guards the zero-cloud quickstart config so it never
+// drifts from the strict config schema.
+func TestLocalDemoConfigLoads(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "examples", "local-demo", "exgress.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseConfig(b)
+	if err != nil {
+		t.Fatalf("local-demo config does not parse: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("local-demo config does not validate: %v", err)
+	}
+}

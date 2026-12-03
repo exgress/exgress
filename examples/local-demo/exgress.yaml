@@ -1,0 +1,45 @@
+# Local quickstart configuration for exgress.
+#
+# Everything runs on the local Docker network — no cloud account, no live API
+# keys, and no demo bypass flags. exgress still verifies real EdDSA OIDC
+# signatures against mock-idp's JWKS, enforces mappings and rules fail-closed,
+# strips the sandbox's placeholder Authorization header, injects the real demo
+# secret only after an allow verdict, and writes receipts to disk.
+
+forward_url: http://exgress:8080/v1/vendors/vercel/forward
+jwks_url: http://mock-idp:9000/.well-known/jwks.json
+
+allowed_teams:
+  - team_local_demo
+
+receipts_path: /var/lib/exgress/receipts.jsonl
+policy_version: local-demo-1
+listen_addr: ":8080"
+
+credentials:
+  static:
+    env:
+      STRIPE_SECRET_KEY: EXGRESS_STRIPE_SECRET_KEY
+
+mappings:
+  - host: mock-stripe
+    path_prefix: /v1/refunds
+    method: POST
+    tool: stripe.create_refund
+    arguments:
+      - name: amount
+        from_body: amount
+      - name: payment_intent
+        from_body: payment_intent
+    inject_headers:
+      Authorization: Bearer ${exgress.secrets.STRIPE_SECRET_KEY}
+    # Plain HTTP is an explicit opt-in for the local mock upstream container.
+    upstream_scheme: http
+    upstream_port: "9001"
+    rules:
+      - name: refund.per_call_limit.tier2
+        type: numeric_max
+        argument: amount
+        max: 5000
+        reason: "Refund exceeds the per-call limit for this agent."
+        corrective_action: "Retry with amount <= 5000.00, or route to tier-1 approval."
