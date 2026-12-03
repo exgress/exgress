@@ -4,7 +4,7 @@
 
 This document explains what this repository implements, what each package does, and how a request flows through the system. It is the fastest way to build a mental model of the codebase.
 
-**Status:** M1–M4 complete (2026-12-03). Shipped and tested: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, SHA-256 hash-chained JSONL receipts with Ed25519 batch signatures, shadow mode, graceful drain, `exgress serve`, `exgress verify`, `exgress keygen`, `exgress version`, R-series benchmarks + replay determinism proofs (`internal/bench`, `docs/benchmarks.md`), reproducible VHS terminal demo (`docs/demo/`), `ROADMAP.md`, and `SECURITY.md`. GoReleaser + GHCR multi-arch release workflows are configured and validated locally (`goreleaser check` + `docker build`; live tag publish pending `v0.1.0`). Not yet shipped: Docker/K8s MITM adapter and other vendors (inc 2; see [ROADMAP.md](../ROADMAP.md)). This document is the contract: any change that alters what is described here must update it in the same PR.
+**Status:** v0.1.0 (2026-12-03). Shipped: server, vercel adapter (OIDC/JWKS), mapping + extraction, built-in rules, hook client (native and OPA dialects), credential resolution and injection (static env + AWS Secrets Manager), upstream forwarding with response relay, SHA-256 hash-chained JSONL receipts with Ed25519 batch signatures, shadow mode, graceful drain, `exgress serve`, `exgress verify`, `exgress keygen`, `exgress version`, R-series benchmarks + replay determinism proofs (`internal/bench`, `docs/benchmarks.md`), reproducible VHS terminal demo (`docs/demo/`), GoReleaser + GHCR multi-arch release workflows, `ROADMAP.md`, and `SECURITY.md`. Not yet shipped: Docker/K8s MITM adapter and other vendors (v0.2; see [ROADMAP.md](../ROADMAP.md)). This document is the contract: any change that alters what is described here must update it in the same PR.
 
 Keep this document updated. Any change that alters what is described here — a new package, a moved responsibility, a changed flow — must update this file in the same PR.
 
@@ -22,7 +22,7 @@ Three core design ideas:
 
 Vendor extensibility is architectural, not incidental: the vercel adapter is the first implementation of a boundary (identity verification + request normalization) that later adapters — E2B (SOCKS5), Daytona (`outboundProxyUrl`), Docker/K8s (generic MITM) — implement without touching the core pipeline. Increment-2 adapters are new packages under `internal/adapter/`, not changes to the core.
 
-Out of scope for this repository, permanently or by increment: stateful cross-action invariants, semantic entailment, HITL workflows, DLP, multi-tenant control plane. See the [PRD](egress-inc1-prd.md) §7 for the full list.
+Out of scope for this repository, permanently or by increment: stateful cross-action invariants, semantic entailment, HITL workflows, DLP, multi-tenant control plane. See [ROADMAP.md](../ROADMAP.md) for the full list.
 
 ## System overview
 
@@ -82,7 +82,7 @@ flowchart TB
 | `templates/vercel` | Copy-paste `networkPolicy` JSON and integration snippets |
 | `templates/opa` | Rego policy implementing the hook verdict schema |
 | `examples/local-demo` | Zero-cloud Docker Compose quickstart (ephemeral EdDSA OIDC issuer + mock upstream) |
-| `docs/` | This document, `hook-spec.md` (evaluator protocol), `recipes.md`, `benchmarks.md`, `demo/` (VHS tape + GIF), and internal PRD |
+| `docs/` | This document, `hook-spec.md` (evaluator protocol), `recipes.md`, `benchmarks.md`, and `demo/` (VHS tape + GIF) |
 
 ### CLI — cmd/exgress
 
@@ -180,7 +180,7 @@ flowchart TB
 exgress runs as a long-running server; it is not a function. The vendor seam requires only a public, HTTP/1.1-capable HTTPS endpoint with a stable URL — which a single static Go binary provides on any host — so the server shape is a design choice, not a limitation.
 
 - **Remote, always:** the gateway never runs inside the sandbox microVM. Everything inside the VM is untrusted — an agent with root can read environment variables, kill daemons, and rewrite configuration — so the decision point must sit outside the trust boundary. The Vercel firewall (host layer) forwards matched traffic one hop further out to exgress; identity crosses that hop cryptographically (per-request OIDC verification), not by network locality.
-- **Supported targets:** any host running the static binary — a container on Railway (reference SaaS deploy, PRD §11.1), the same container inside a customer VPC (BYOC), a Docker host, a Kubernetes pod, or a single VM. No orchestrator is required. M1 ships a Dockerfile and docker-compose.yml in the repo root so deploy-as-server is a one-command path; M4 ships goreleaser artifacts (linux/amd64, linux/arm64) and `go install github.com/exgress/exgress/cmd/exgress@latest` support. The Open Policy Agent distribution model is the reference: one Go binary, self-hosted everywhere, commercial control plane behind it.
+- **Supported targets:** any host running the static binary — a container on Railway (reference container deploy), the same container inside a customer VPC (BYOC), a Docker host, a Kubernetes pod, or a single VM. No orchestrator is required. The repo ships a Dockerfile and `docker-compose.yml` for one-command self-hosting, GoReleaser static binaries (`linux`/`darwin` × `amd64`/`arm64`), multi-arch GHCR distroless images, and `go install github.com/exgress/exgress/cmd/exgress@latest` support. The Open Policy Agent distribution model is the reference: one Go binary, self-hosted everywhere, with any external policy evaluator behind the hook.
 - **Stable URL is load-bearing:** the vendor OIDC token's `aud` claim pins to the deployment's public URL. A deployment picks its address once; moving a gateway means updating the sandbox `networkPolicy` and the `aud` it implies.
 - **Function runtimes — explicitly deferred:** serverless functions break three load-bearing behaviors: (1) receipts are append-only, hash-chained JSONL on a persistent filesystem, which function runtimes do not provide; (2) cold starts re-fetch the Vercel JWKS and rebuild upstream keep-alive pools, defeating the p99 latency targets that depend on warm state; and (3) per-invocation timeouts and instances are a poor fit for long or large upstream responses. A function mode (receipts to object storage, signing keys to a KMS) is a possible later deployment mode to bolt on — it is not the product's shape.
 

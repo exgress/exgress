@@ -1,5 +1,5 @@
 // Package bench implements the R-series gateway-leg benchmarks and replay
-// determinism verification (PRD §8).
+// determinism verification (see docs/benchmarks.md).
 //
 // Standard Go benchmarks:
 //
@@ -736,7 +736,7 @@ func TestRSeriesPercentiles(t *testing.T) {
 	t.Log(buf.String())
 }
 
-// TestReceiptReplayDeterminism verifies PRD §8.2:
+// TestReceiptReplayDeterminism verifies the full acceptance replay property:
 // over-limit refund denied with corrective action -> retry within bounds allowed
 // -> signed receipts pass offline `exgress verify` -> replaying every recorded
 // receipt against its pinned evaluator reproduces the verdict byte-identically

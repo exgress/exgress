@@ -35,15 +35,14 @@ sequenceDiagram
     FW-->>SB: 200 OK
 ```
 
-**Status: v0.1 / M4 ready (2026-12-03).** Deterministic verdicts, built-in
-rules, native & OPA hook dialects, OIDC/JWKS verification, post-allow credential
-injection (env & AWS Secrets Manager), upstream forwarding with response relay,
-shadow mode, SHA-256 hash-chained receipts with Ed25519 batch signatures,
-graceful drain, `exgress verify`, `exgress keygen`, `exgress version`, and
-R-series Go benchmarks ([docs/benchmarks.md](docs/benchmarks.md)) are shipped
-and tested (decision and action paths live-verified against Vercel Sandbox and
-`api.stripe.com`); GoReleaser + GHCR multi-arch release workflows are configured
-and validated locally pending the `v0.1.0` tag. See
+**Status: v0.1.0 (2026-12-03).** Deterministic verdicts, built-in rules, native
+& OPA hook dialects, OIDC/JWKS verification, post-allow credential injection
+(env & AWS Secrets Manager), upstream forwarding with response relay, shadow
+mode, SHA-256 hash-chained receipts with Ed25519 batch signatures, graceful
+drain, `exgress verify`, `exgress keygen`, `exgress version`, R-series Go
+benchmarks ([docs/benchmarks.md](docs/benchmarks.md)), and multi-arch
+GoReleaser + GHCR release workflows are shipped (decision and action paths
+live-verified against Vercel Sandbox and `api.stripe.com`). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md).
 
 ## Try it locally (zero cloud)

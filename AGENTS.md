@@ -6,9 +6,9 @@ Instructions for AI agents working in this repository.
 
 Read `docs/ARCHITECTURE.md` first. It is the build contract for this codebase — the system model, package responsibilities, core flows, and deployment posture — and the fastest way to build correct context. Any change that alters what it describes must update it in the same PR.
 
-`docs/egress-inc1-prd.md` is the internal requirements source (distribution rules in its header): FR numbers are commit and test references, and its milestones define what each increment must ship.
+`ROADMAP.md` defines the shipped scope, planned increments, and permanent non-goals for this repository.
 
-Status: M1–M4 complete (2026-12-03) — the decision path, action path (credential injection, upstream forwarding, response relay), evidence path (SHA-256 hash-chained receipts, Ed25519 batch signatures, `exgress verify`, `exgress keygen`, graceful drain), and proof/launch deliverables (R-series Go benchmarks, `exgress version`, VHS terminal demo, `ROADMAP.md`, `SECURITY.md`) are shipped and tested; GoReleaser + GHCR multi-arch release workflows are configured and validated locally pending the first release tag. ARCHITECTURE.md is the living contract: keep it honest in both directions as later increments land.
+Status: v0.1.0 (2026-12-03) — the decision path, action path (credential injection, upstream forwarding, response relay), evidence path (SHA-256 hash-chained receipts, Ed25519 batch signatures, `exgress verify`, `exgress keygen`, graceful drain), and release/proof deliverables (R-series Go benchmarks, `exgress version`, VHS terminal demo, GoReleaser + GHCR multi-arch workflows, `ROADMAP.md`, `SECURITY.md`) are shipped. ARCHITECTURE.md is the living contract: keep it honest in both directions as later increments land.
 
 ## Non-negotiable invariants
 
@@ -34,4 +34,4 @@ Reviews contain only findings that matter. One short paragraph per finding — n
 
 Focus on: any path that can pass traffic without a verified identity or a policy verdict; race conditions in receipt chaining and credential zeroing; error handling that swallows a deny; OIDC verification gaps; secret material reaching logs, receipts, or hook payloads; resource leaks in connection pools; config parsing that silently accepts unknown or malformed entries.
 
-Skip: style nits (`gofmt` and `golangci-lint` cover those), test-coverage commentary, dependency choices already ratified above, and anything the PRD classifies as out of scope for the current increment.
+Skip: style nits (`gofmt` and `golangci-lint` cover those), test-coverage commentary, dependency choices already ratified above, and anything `ROADMAP.md` classifies as out of scope for the current increment.
