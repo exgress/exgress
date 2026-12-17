@@ -1,0 +1,79 @@
+[
+  {
+    "name": "minimal_shadow_allow",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":1,\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"receipt_id\":\"rcpt_0123456789abcdef\",\"time\":\"2026-12-03T05:00:00Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\"},\"request_digest\":\"1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"verdict\":\"allow\",\"code\":\"ok\",\"shadow\":true,\"latency_ms\":0.4}",
+    "canonical": "exgress.receipt.v1\n{\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":0.4,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"receipt_id\":\"rcpt_0123456789abcdef\",\"request_digest\":\"1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988\",\"seq\":1,\"shadow\":true,\"time\":\"2026-12-03T05:00:00Z\",\"type\":\"receipt\",\"verdict\":\"allow\"}",
+    "hash": "76c461b943a4ec33c8c75e622492e672653a5b7a95bd8cb0d30b6749fe5ddad5",
+    "rejects": false
+  },
+  {
+    "name": "full_deny_stamp",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":2,\"attempt\":1,\"prev_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"receipt_id\":\"rcpt_fedcba9876543210\",\"time\":\"2026-12-03T05:00:01.5Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"claims\":{\"team_id\":\"team_allowed\",\"exp\":1796272763}},\"request_digest\":\"9a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f0213\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"tool\":\"stripe.create_refund\",\"arguments\":{\"amount\":12000.50,\"payment_intent\":\"pi_1\"},\"verdict\":\"deny\",\"code\":\"policy_violation\",\"rule\":\"refund.per_call_limit\",\"reason\":\"retry with \\\"amount\u003c=5000\\\"\",\"corrective_action\":\"Retry with amount \u003c= 5000.00\",\"policy_version\":\"refund-policy-v1\",\"snapshot_id\":\"snap-7\",\"shadow\":false,\"latency_ms\":12.5}",
+    "canonical": "exgress.receipt.v1\n{\"arguments\":{\"amount\":12000.50,\"payment_intent\":\"pi_1\"},\"attempt\":1,\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"policy_violation\",\"corrective_action\":\"Retry with amount \\u003c= 5000.00\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"claims\":{\"exp\":1796272763,\"team_id\":\"team_allowed\"},\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":12.5,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"policy_version\":\"refund-policy-v1\",\"prev_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reason\":\"retry with \\\"amount\\u003c=5000\\\"\",\"receipt_id\":\"rcpt_fedcba9876543210\",\"request_digest\":\"9a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f0213\",\"rule\":\"refund.per_call_limit\",\"seq\":2,\"shadow\":false,\"snapshot_id\":\"snap-7\",\"time\":\"2026-12-03T05:00:01.5Z\",\"tool\":\"stripe.create_refund\",\"type\":\"receipt\",\"verdict\":\"deny\"}",
+    "hash": "921fef38b22b06eb1498759e703c68f35dc3c551ea44661e3bf3b5638bc27ad6",
+    "rejects": false
+  },
+  {
+    "name": "hash_field_exclusion",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":2,\"attempt\":1,\"prev_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"receipt_id\":\"rcpt_fedcba9876543210\",\"time\":\"2026-12-03T05:00:01.5Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"claims\":{\"team_id\":\"team_allowed\",\"exp\":1796272763}},\"request_digest\":\"9a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f0213\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"tool\":\"stripe.create_refund\",\"arguments\":{\"amount\":12000.50,\"payment_intent\":\"pi_1\"},\"verdict\":\"deny\",\"code\":\"policy_violation\",\"rule\":\"refund.per_call_limit\",\"reason\":\"retry with \\\"amount\u003c=5000\\\"\",\"corrective_action\":\"Retry with amount \u003c= 5000.00\",\"policy_version\":\"refund-policy-v1\",\"snapshot_id\":\"snap-7\",\"shadow\":false,\"latency_ms\":12.5}",
+    "canonical": "exgress.receipt.v1\n{\"arguments\":{\"amount\":12000.50,\"payment_intent\":\"pi_1\"},\"attempt\":1,\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"policy_violation\",\"corrective_action\":\"Retry with amount \\u003c= 5000.00\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"claims\":{\"exp\":1796272763,\"team_id\":\"team_allowed\"},\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":12.5,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"policy_version\":\"refund-policy-v1\",\"prev_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reason\":\"retry with \\\"amount\\u003c=5000\\\"\",\"receipt_id\":\"rcpt_fedcba9876543210\",\"request_digest\":\"9a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f02139a8b7c6d5e4f0213\",\"rule\":\"refund.per_call_limit\",\"seq\":2,\"shadow\":false,\"snapshot_id\":\"snap-7\",\"time\":\"2026-12-03T05:00:01.5Z\",\"tool\":\"stripe.create_refund\",\"type\":\"receipt\",\"verdict\":\"deny\"}",
+    "hash": "921fef38b22b06eb1498759e703c68f35dc3c551ea44661e3bf3b5638bc27ad6",
+    "rejects": false
+  },
+  {
+    "name": "float_token_preservation",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":3,\"prev_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"receipt_id\":\"rcpt_1111222233334444\",\"time\":\"2026-12-03T05:00:02Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\"},\"request_digest\":\"0f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/charges\",\"tool\":\"stripe.create_charge\",\"arguments\":{\"amount\":12000.50,\"rate\":0.100,\"qty\":3},\"verdict\":\"allow\",\"code\":\"ok\",\"policy_version\":\"refund-policy-v1\",\"snapshot_id\":\"snap-7\",\"shadow\":false,\"latency_ms\":1.25,\"upstream_status\":402}",
+    "canonical": "exgress.receipt.v1\n{\"arguments\":{\"amount\":12000.50,\"qty\":3,\"rate\":0.100},\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":1.25,\"method\":\"POST\",\"path\":\"/v1/charges\",\"policy_version\":\"refund-policy-v1\",\"prev_hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"receipt_id\":\"rcpt_1111222233334444\",\"request_digest\":\"0f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978\",\"seq\":3,\"shadow\":false,\"snapshot_id\":\"snap-7\",\"time\":\"2026-12-03T05:00:02Z\",\"tool\":\"stripe.create_charge\",\"type\":\"receipt\",\"upstream_status\":402,\"verdict\":\"allow\"}",
+    "hash": "cd199ddd6671433b4ebe43b2ff0211cfd6911905f2d76afc8d4c259f2a0755d0",
+    "rejects": false
+  },
+  {
+    "name": "big_integer_token",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":4,\"prev_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_id\":\"rcpt_5555666677778888\",\"time\":\"2026-12-03T05:00:03Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"claims\":{\"big\":123456789012345678901234567890}},\"request_digest\":\"a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"verdict\":\"allow\",\"code\":\"ok\",\"shadow\":false,\"latency_ms\":2}",
+    "canonical": "exgress.receipt.v1\n{\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"claims\":{\"big\":123456789012345678901234567890},\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":2,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"prev_hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"receipt_id\":\"rcpt_5555666677778888\",\"request_digest\":\"a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718\",\"seq\":4,\"shadow\":false,\"time\":\"2026-12-03T05:00:03Z\",\"type\":\"receipt\",\"verdict\":\"allow\"}",
+    "hash": "69fcc41b131192ab79336522619010b2c6ca4b408ddda656aa9f0c1a0a0ea98d",
+    "rejects": false
+  },
+  {
+    "name": "unicode_keys_and_values",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":5,\"prev_hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"receipt_id\":\"rcpt_9999aaaabbbbcccc\",\"time\":\"2026-12-03T05:00:04Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\"},\"request_digest\":\"778899aabbccddee778899aabbccddee778899aabbccddee778899aabbccddee\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"tool\":\"stripe.create_refund\",\"arguments\":{\"café\":\"naïve—🚀\",\"日本語\":\"値\"},\"verdict\":\"allow\",\"code\":\"ok\",\"shadow\":false,\"latency_ms\":3.5}",
+    "canonical": "exgress.receipt.v1\n{\"arguments\":{\"café\":\"naïve—🚀\",\"日本語\":\"値\"},\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":3.5,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"prev_hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"receipt_id\":\"rcpt_9999aaaabbbbcccc\",\"request_digest\":\"778899aabbccddee778899aabbccddee778899aabbccddee778899aabbccddee\",\"seq\":5,\"shadow\":false,\"time\":\"2026-12-03T05:00:04Z\",\"tool\":\"stripe.create_refund\",\"type\":\"receipt\",\"verdict\":\"allow\"}",
+    "hash": "bdbfdc0534780aadbd7e9111d1a9aa0d502f033c202276b233ac154a9f64d738",
+    "rejects": false
+  },
+  {
+    "name": "nested_containers_sorted",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":6,\"prev_hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"receipt_id\":\"rcpt_ddddeeeeffff0000\",\"time\":\"2026-12-03T05:00:05Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"claims\":{\"z\":\"last\",\"a\":2,\"nested\":{\"m\":[\"x\",2,true,null],\"b\":1}}},\"request_digest\":\"5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"verdict\":\"allow\",\"code\":\"ok\",\"shadow\":false,\"latency_ms\":4}",
+    "canonical": "exgress.receipt.v1\n{\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"claims\":{\"a\":2,\"nested\":{\"b\":1,\"m\":[\"x\",2,true,null]},\"z\":\"last\"},\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":4,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"prev_hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",\"receipt_id\":\"rcpt_ddddeeeeffff0000\",\"request_digest\":\"5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b5a4b3c2d1e0f9a8b\",\"seq\":6,\"shadow\":false,\"time\":\"2026-12-03T05:00:05Z\",\"type\":\"receipt\",\"verdict\":\"allow\"}",
+    "hash": "c38b0b5e488e28deef2fb033ea89c51fa4dae4fb5bfb1ebf79b4df4ae40e39fb",
+    "rejects": false
+  },
+  {
+    "name": "empty_arguments_canonicalization",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_0123456789abcdef\",\"seq\":7,\"prev_hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"receipt_id\":\"rcpt_1234cdef5678ab90\",\"time\":\"2026-12-03T05:00:06Z\",\"identity\":{\"vendor\":\"vercel\",\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\"},\"request_digest\":\"0987654321fedcba0987654321fedcba0987654321fedcba0987654321fedcba\",\"method\":\"POST\",\"host\":\"api.stripe.com\",\"path\":\"/v1/refunds\",\"arguments\":{},\"verdict\":\"allow\",\"code\":\"ok\",\"shadow\":false,\"latency_ms\":0.8}",
+    "canonical": "exgress.receipt.v1\n{\"arguments\":{},\"chain_id\":\"chn_0123456789abcdef\",\"code\":\"ok\",\"host\":\"api.stripe.com\",\"identity\":{\"account\":\"team_allowed\",\"agent\":\"payments-agent\",\"session\":\"sbx_1\",\"vendor\":\"vercel\"},\"latency_ms\":0.8,\"method\":\"POST\",\"path\":\"/v1/refunds\",\"prev_hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",\"receipt_id\":\"rcpt_1234cdef5678ab90\",\"request_digest\":\"0987654321fedcba0987654321fedcba0987654321fedcba0987654321fedcba\",\"seq\":7,\"shadow\":false,\"time\":\"2026-12-03T05:00:06Z\",\"type\":\"receipt\",\"verdict\":\"allow\"}",
+    "hash": "905060ba3b71e8234626943845a03192c5ad54d8eb2864c14555862b8ea46dc5",
+    "rejects": false
+  },
+  {
+    "name": "reject_duplicate_key",
+    "record_json": "{\"type\":\"receipt\",\"chain_id\":\"chn_x\",\"type\":\"signature\"}",
+    "canonical": "",
+    "hash": "",
+    "rejects": true
+  },
+  {
+    "name": "reject_trailing_bytes",
+    "record_json": "{\"type\":\"receipt\"} trailing",
+    "canonical": "",
+    "hash": "",
+    "rejects": true
+  },
+  {
+    "name": "reject_non_object",
+    "record_json": "[1,2,3]",
+    "canonical": "",
+    "hash": "",
+    "rejects": true
+  }
+]
